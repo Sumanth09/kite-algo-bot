@@ -1,0 +1,6 @@
+event_id,source,company_name,symbol,sector,event_type,headline,event_time,effective_date,severity_score,relevance_score,sentiment_bias,confidence
+csv-001,manual,HDFC Bank,HDFCBANK,banks,financial_results,Q3 results: PAT beats estimates,2026-07-06T15:30:00,2026-07-06,85,85,0.6,0.8
+csv-002,manual,Infosys,INFY,it,earnings_call,Post-results management earnings call,2026-07-07T11:00:00,2026-07-07,70,80,0.0,0.6
+csv-003,manual,Reliance,RELIANCE,energy,product_launch,Unveils new energy product launch,2026-07-06T11:30:00,2026-07-06,60,75,0.5,0.7
+csv-004,manual,ICICI Bank,ICICIBANK,banks,board_meeting,Board meeting to consider fund raise,2026-07-08T14:00:00,2026-07-08,65,80,0.0,0.6
+csv-005,manual,TCS,TCS,it,analyst_meet,Analyst meet on FY guidance,2026-07-06T13:00:00,2026-07-06,45,70,0.2,0.5

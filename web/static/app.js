@@ -1,0 +1,275 @@
+// Kite Algo Bot dashboard — vanilla JS control panel.
+const $ = (id) => document.getElementById(id);
+const api = async (path, method = "GET", body = null) => {
+  const opts = { method, headers: { "Content-Type": "application/json" } };
+  if (body) opts.body = JSON.stringify(body);
+  const r = await fetch(path, opts);
+  return r.json();
+};
+const fmt = (n, d = 0) => (n == null ? "—" : Number(n).toLocaleString("en-IN", { maximumFractionDigits: d }));
+const cls = (n) => (n > 0 ? "pos" : n < 0 ? "neg" : "");
+function toast(msg) {
+  const t = $("toast"); t.textContent = msg; t.style.display = "block";
+  clearTimeout(window._tt); window._tt = setTimeout(() => (t.style.display = "none"), 3500);
+}
+
+let selectedStyle = "intraday";
+let btChart = null;
+
+// ---------- tabs ----------
+document.querySelectorAll(".tab").forEach((tab) => {
+  tab.onclick = () => {
+    document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
+    document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
+    tab.classList.add("active");
+    $("view-" + tab.dataset.view).classList.add("active");
+  };
+});
+
+// ---------- setup ----------
+async function loadConfig() {
+  const c = await api("/api/config");
+  selectedStyle = c.style || "intraday";
+  applyStyleToggle();
+  $("cfgCapital").value = c.capital ?? 200000;
+  $("cfgUniverse").value = (c.universe || []).join(", ");
+  $("cfgRiskPer").value = c.risk?.max_risk_per_trade_pct ?? 0.5;
+  $("cfgDailyLoss").value = c.risk?.max_daily_loss_pct ?? 3;
+  $("cfgMaxPos").value = c.risk?.max_open_positions ?? 4;
+  $("cfgMinScore").value = c.scoring?.min_score_to_trade ?? 65;
+  $("cfgMinFinal").value = c.decision?.min_final_score ?? 60;
+  $("cfgEvents").checked = c.events?.enabled ?? true;
+  $("cfgInter").checked = c.intermarket?.enabled ?? true;
+  renderStrategies(c._strategy_list || []);
+  $("styleBadge").textContent = "style: " + selectedStyle;
+}
+
+function applyStyleToggle() {
+  document.querySelectorAll("#styleToggle button").forEach((b) =>
+    b.classList.toggle("on", b.dataset.style === selectedStyle));
+  $("styleHint").textContent = selectedStyle === "swing"
+    ? "Swing: daily candles, CNC delivery, positions held for days–weeks (3 swing strategies)."
+    : "Intraday: minute candles, MIS, auto square-off same day (7 intraday strategies).";
+  document.querySelectorAll("#stratList .strat").forEach((el) => {
+    const ok = el.dataset.styles.split(",").includes(selectedStyle);
+    el.style.opacity = ok ? "1" : "0.35";
+  });
+}
+document.querySelectorAll("#styleToggle button").forEach((b) => {
+  b.onclick = () => { selectedStyle = b.dataset.style; applyStyleToggle(); };
+});
+
+function renderStrategies(list) {
+  $("stratList").innerHTML = list.map((s) => `
+    <div class="strat" data-styles="${s.styles.join(",")}">
+      <input type="checkbox" style="width:auto" data-strat="${s.name}" ${s.enabled ? "checked" : ""}/>
+      <span>${s.name}</span>
+      <span class="styles">${s.styles.join(" · ")}</span>
+    </div>`).join("");
+  applyStyleToggle();
+}
+
+function collectPatch() {
+  const stratsEnabled = {};
+  document.querySelectorAll("#stratList input[data-strat]").forEach((c) => {
+    stratsEnabled[c.dataset.strat] = c.checked;
+  });
+  return {
+    style: selectedStyle,
+    capital: Number($("cfgCapital").value),
+    universe: $("cfgUniverse").value.split(",").map((s) => s.trim()).filter(Boolean),
+    risk: {
+      max_risk_per_trade_pct: Number($("cfgRiskPer").value),
+      max_daily_loss_pct: Number($("cfgDailyLoss").value),
+      max_open_positions: Number($("cfgMaxPos").value),
+    },
+    scoring: { min_score_to_trade: Number($("cfgMinScore").value) },
+    decision: { min_final_score: Number($("cfgMinFinal").value) },
+    events: { enabled: $("cfgEvents").checked },
+    intermarket: { enabled: $("cfgInter").checked },
+    strategies_enabled: stratsEnabled,
+  };
+}
+
+$("btnApply").onclick = async () => {
+  await api("/api/config", "POST", { patch: collectPatch() });
+  $("styleBadge").textContent = "style: " + selectedStyle;
+  $("setupMsg").textContent = "Applied (session).";
+  toast("Settings applied for this session.");
+};
+$("btnSave").onclick = async () => {
+  await api("/api/config", "POST", { patch: collectPatch() });
+  await api("/api/config/save", "POST");
+  $("setupMsg").textContent = "Saved to config.yaml.";
+  toast("Saved to config.yaml.");
+};
+
+// ---------- kite auth ----------
+$("btnAuthUrl").onclick = async () => {
+  const r = await api("/api/auth/url");
+  $("authUrlBox").innerHTML = r.ok
+    ? `<a href="${r.url}" target="_blank" rel="noopener">Open Kite login ↗</a>`
+    : `<span class="neg">${r.error}</span>`;
+};
+$("btnAuthToken").onclick = async () => {
+  const r = await api("/api/auth/token", "POST", { request_token: $("reqToken").value });
+  $("authMsg").innerHTML = r.ok ? `<span class="pos">${r.message}</span>` : `<span class="neg">${r.error}</span>`;
+};
+
+// ---------- backtest ----------
+$("btnBacktest").onclick = async () => {
+  const r = await api("/api/backtest", "POST", {
+    style: $("btStyle").value || null, days: Number($("btDays").value), walkforward: $("btWf").checked,
+  });
+  if (!r.ok) return toast(r.error || "Could not start.");
+  $("btMsg").textContent = "Running…"; $("btnBacktest").disabled = true;
+  pollBacktest();
+};
+async function pollBacktest() {
+  const s = await api("/api/backtest/status");
+  if (s.running) { setTimeout(pollBacktest, 800); return; }
+  $("btnBacktest").disabled = false;
+  if (s.error) { $("btMsg").textContent = "Error: " + s.error; return; }
+  if (s.result) { $("btMsg").textContent = "Done " + s.result.finished_at; renderBacktest(s.result); }
+}
+function renderBacktest(res) {
+  $("btResults").style.display = "block";
+  const m = res.metrics;
+  const cards = [
+    ["Trades", fmt(m.trades)], ["Win %", fmt(m.win_rate, 1)],
+    ["Net P&L", fmt(m.net_pnl, 0), cls(m.net_pnl)], ["Profit factor", fmt(m.profit_factor, 2)],
+    ["Expectancy", fmt(m.expectancy, 0), cls(m.expectancy)], ["Avg win", fmt(m.avg_win, 0)],
+    ["Avg loss", fmt(m.avg_loss, 0)], ["Max DD %", fmt(m.max_drawdown_pct, 2)],
+  ];
+  $("btMetrics").innerHTML = cards.map(([l, v, c]) =>
+    `<div class="card metric"><div class="v ${c || ""}">${v}</div><div class="l">${l}</div></div>`).join("");
+
+  const rows = Object.entries(res.by_strategy).map(([n, s]) =>
+    `<tr><td>${n}</td><td>${s.trades}</td><td>${fmt(s.win_rate, 1)}</td><td class="${cls(s.net_pnl)}">${fmt(s.net_pnl, 0)}</td></tr>`).join("");
+  $("btStratTable").innerHTML = `<tr><th>strategy</th><th>trades</th><th>win%</th><th>net</th></tr>${rows}`;
+
+  $("btTrades").innerHTML = tradeTable(res.trades);
+  drawEquity(res.equity_curve);
+}
+function drawEquity(curve) {
+  if (typeof Chart === "undefined") return;
+  const ctx = $("btChart").getContext("2d");
+  if (btChart) btChart.destroy();
+  btChart = new Chart(ctx, {
+    type: "line",
+    data: { labels: curve.map((_, i) => i), datasets: [{ data: curve, borderColor: "#2f81f7",
+      backgroundColor: "rgba(47,129,247,.1)", fill: true, pointRadius: 0, borderWidth: 2 }] },
+    options: { plugins: { legend: { display: false } }, scales: {
+      x: { display: false }, y: { ticks: { color: "#8b98a9" }, grid: { color: "#2a3242" } } } },
+  });
+}
+
+// ---------- session (paper/live) ----------
+function updateModeHint() {
+  const feed = $("sesData").value, mode = $("sesMode").value;
+  $("simOpts").style.display = feed === "sim" ? "flex" : "none";
+  let msg, warn = false;
+  if (feed === "sim" && mode === "paper") msg = "Offline demo: synthetic data, simulated fills.";
+  else if (feed === "sim" && mode === "live") { msg = "⚠ Live orders need the live Kite data feed — switch data feed to Live."; warn = true; }
+  else if (feed === "live" && mode === "paper") msg = "Real Kite market data → simulated fills (no real orders). Safe way to watch the bot live.";
+  else { msg = "⚠ REAL market data AND REAL orders. Requires mode=live + ALLOW_LIVE=true + valid token."; warn = true; }
+  $("modeHint").innerHTML = warn ? `<span class="neg">${msg}</span>` : msg;
+}
+$("sesData").onchange = updateModeHint;
+$("sesMode").onchange = updateModeHint;
+
+$("btnKiteTest").onclick = async () => {
+  $("kiteTestMsg").textContent = "Testing…";
+  const r = await api("/api/kite/test");
+  if (!r.ok) { $("kiteTestMsg").innerHTML = `<span class="neg">${r.error}</span>`; return; }
+  const chips = Object.entries(r.ltps || {}).map(([k, v]) => `${k} ${fmt(v, 2)}`).join(" · ");
+  $("kiteTestMsg").innerHTML = `<span class="pos">Connected as ${r.user}.</span> ${chips}`;
+};
+
+$("btnStart").onclick = async () => {
+  const feed = $("sesData").value, mode = $("sesMode").value;
+  if (mode === "live" && !confirm("Start LIVE trading? Real orders may be placed on your Zerodha account.")) return;
+  if (feed === "live" && mode === "paper" && !confirm("Connect to the LIVE Kite market feed? (No real orders — simulated fills.)")) return;
+  const r = await api("/api/session/start", "POST", {
+    mode, data_feed: feed, style: $("sesStyle").value || null,
+    days: Number($("sesDays").value), speed: Number($("sesSpeed").value),
+  });
+  if (!r.ok) return toast(r.error || "Could not start.");
+  toast(`Session started — ${r.mode} on ${r.data_feed} data.`);
+};
+$("btnStop").onclick = async () => { await api("/api/session/stop", "POST"); toast("Stopping…"); };
+
+function tradeTable(trades) {
+  if (!trades || !trades.length) return `<tr><td class="muted">No trades yet.</td></tr>`;
+  const head = `<tr><th>symbol</th><th>side</th><th>strat</th><th>qty</th><th>entry</th><th>exit</th><th>reason</th><th>net</th></tr>`;
+  const rows = trades.slice().reverse().map((t) =>
+    `<tr><td>${t.symbol}</td><td><span class="pill ${t.side.toLowerCase()}">${t.side}</span></td>
+      <td>${t.strategy}</td><td>${t.qty}</td><td>${fmt(t.entry, 2)}</td><td>${fmt(t.exit, 2)}</td>
+      <td class="muted">${t.exit_reason}</td><td class="${cls(t.net_pnl)}">${fmt(t.net_pnl, 0)}</td></tr>`).join("");
+  return head + rows;
+}
+
+async function pollStatus() {
+  try {
+    const s = await api("/api/status");
+    const active = s.session && s.session.active;
+    $("sessionBadge").innerHTML = `<span class="dot ${active ? "on" : "off"}"></span> ${active ? (s.session.mode + " · " + (s.session.style || "")) : "idle"}`;
+    $("btnStop").disabled = !active;
+    $("btnStart").disabled = !!active;
+    $("sesProgress").style.width = Math.round((s.progress || 0) * 100) + "%";
+
+    $("killBox").innerHTML = s.kill_switch
+      ? `<span class="pill block">KILL SWITCH: ${s.kill_switch}</span>` : "";
+
+    const d = s.data;
+    if (d && d.data_feed === "live") {
+      const conn = d.ws_connected ? `<span class="pos">● websocket connected</span>` : `<span class="neg">● websocket down</span>`;
+      const chips = Object.entries(d.ltps || {}).map(([k, v]) => `${k} ${fmt(v, 2)}`).join(" · ");
+      $("feedStatus").innerHTML = `${conn} &nbsp; <span class="muted">${chips}</span>`;
+    } else if (active) {
+      $("feedStatus").innerHTML = `<span class="muted">● simulated feed</span>`;
+    } else {
+      $("feedStatus").innerHTML = "";
+    }
+
+    const m = [
+      ["Equity", fmt(s.equity, 0)], ["Realized", fmt(s.realized_pnl, 0), cls(s.realized_pnl)],
+      ["Unrealized", fmt(s.unrealized_pnl, 0), cls(s.unrealized_pnl)], ["Open risk", fmt(s.open_risk, 0)],
+    ];
+    $("liveMetrics").innerHTML = m.map(([l, v, c]) =>
+      `<div class="card metric"><div class="v ${c || ""}">${v}</div><div class="l">${l}</div></div>`).join("");
+
+    const pos = s.positions || [];
+    $("livePositions").innerHTML = pos.length
+      ? `<tr><th>sym</th><th>side</th><th>qty</th><th>entry</th><th>px</th><th>stop</th><th>target</th><th>uPnL</th></tr>` +
+        pos.map((p) => `<tr><td>${p.symbol}</td><td><span class="pill ${p.side.toLowerCase()}">${p.side}</span></td>
+          <td>${p.qty}</td><td>${fmt(p.entry, 2)}</td><td>${fmt(p.price, 2)}</td><td>${fmt(p.stop, 2)}</td>
+          <td>${fmt(p.target, 2)}</td><td class="${cls(p.unrealized)}">${fmt(p.unrealized, 0)}</td></tr>`).join("")
+      : `<tr><td class="muted">No open positions.</td></tr>`;
+
+    if (active || pos.length || s.trades_count) {
+      const [dec, tr] = await Promise.all([api("/api/decisions?limit=40"), api("/api/trades")]);
+      renderDecisions(dec);
+      $("liveTrades").innerHTML = tradeTable(tr);
+    }
+  } catch (e) { /* ignore transient */ }
+  setTimeout(pollStatus, 1500);
+}
+
+function renderDecisions(dec) {
+  if (!dec || !dec.length) { $("liveDecisions").innerHTML = `<tr><td class="muted">No decisions yet.</td></tr>`; return; }
+  const head = `<tr><th>sym</th><th>strat</th><th></th><th>final</th><th>scores (t/e/x/l/r/rk)</th><th>reason</th></tr>`;
+  const rows = dec.map((d) => {
+    const sc = d.scores || {};
+    const s6 = `${fmt(sc.technical)}/${fmt(sc.event)}/${fmt(sc.intermarket)}/${fmt(sc.liquidity)}/${fmt(sc.regime)}/${fmt(sc.risk)}`;
+    const verdict = d.trade_allowed ? `<span class="pill allow">ALLOW</span>` : `<span class="pill block">BLOCK</span>`;
+    const reason = (d.rejection_reasons || []).join("; ");
+    return `<tr><td>${d.symbol}</td><td>${d.strategy}</td><td>${verdict}</td>
+      <td>${fmt(d.final_score, 1)}</td><td class="scores">${s6}</td><td class="muted">${reason}</td></tr>`;
+  }).join("");
+  $("liveDecisions").innerHTML = head + rows;
+}
+
+loadConfig();
+updateModeHint();
+pollStatus();

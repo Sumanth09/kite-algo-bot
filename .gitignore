@@ -1,0 +1,14 @@
+.env
+__pycache__/
+*.pyc
+logs/*.csv
+logs/*.jsonl
+logs/*.log
+data/csv/
+data/events/event_history.jsonl
+data/events/event_features.jsonl
+.venv/
+venv/
+.pytest_cache/
+.DS_Store
+.claude/

@@ -1,0 +1,71 @@
+:root {
+  --bg: #0e1117; --panel: #161b22; --panel2: #1c2330; --border: #2a3242;
+  --text: #e6edf3; --muted: #8b98a9; --accent: #2f81f7; --green: #3fb950;
+  --red: #f85149; --amber: #d29922; --chip: #21262d;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg); color: var(--text); font-size: 14px;
+}
+header {
+  display: flex; align-items: center; gap: 16px; padding: 12px 20px;
+  border-bottom: 1px solid var(--border); background: var(--panel);
+  position: sticky; top: 0; z-index: 10;
+}
+header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+header .badge { font-size: 11px; color: var(--muted); border: 1px solid var(--border);
+  padding: 2px 8px; border-radius: 20px; }
+.tabs { display: flex; gap: 4px; margin-left: auto; }
+.tab { padding: 6px 14px; border-radius: 6px; cursor: pointer; color: var(--muted); }
+.tab.active { background: var(--panel2); color: var(--text); }
+main { padding: 20px; max-width: 1200px; margin: 0 auto; }
+.view { display: none; }
+.view.active { display: block; }
+.grid { display: grid; gap: 16px; }
+.cols-2 { grid-template-columns: 1fr 1fr; }
+.cols-3 { grid-template-columns: repeat(3, 1fr); }
+.cols-4 { grid-template-columns: repeat(4, 1fr); }
+.card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+.card h3 { margin: 0 0 12px; font-size: 13px; color: var(--muted); text-transform: uppercase;
+  letter-spacing: .04em; font-weight: 600; }
+label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+input, select, textarea {
+  width: 100%; background: var(--panel2); border: 1px solid var(--border);
+  color: var(--text); border-radius: 6px; padding: 8px 10px; font-size: 13px;
+}
+textarea { min-height: 80px; resize: vertical; font-family: ui-monospace, monospace; }
+button {
+  background: var(--accent); color: white; border: none; border-radius: 6px;
+  padding: 9px 16px; font-size: 13px; font-weight: 600; cursor: pointer;
+}
+button.secondary { background: var(--chip); color: var(--text); border: 1px solid var(--border); }
+button.danger { background: var(--red); }
+button:disabled { opacity: .5; cursor: not-allowed; }
+.row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.metric { text-align: center; }
+.metric .v { font-size: 22px; font-weight: 700; }
+.metric .l { font-size: 11px; color: var(--muted); text-transform: uppercase; }
+.pos { color: var(--green); } .neg { color: var(--red); }
+table { width: 100%; border-collapse: collapse; font-size: 12px; }
+th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }
+th { color: var(--muted); font-weight: 600; position: sticky; top: 0; background: var(--panel); }
+.scroll { max-height: 320px; overflow: auto; }
+.pill { display: inline-block; padding: 1px 7px; border-radius: 20px; font-size: 11px; }
+.pill.buy { background: rgba(63,185,80,.15); color: var(--green); }
+.pill.sell { background: rgba(248,81,73,.15); color: var(--red); }
+.pill.allow { background: rgba(63,185,80,.15); color: var(--green); }
+.pill.block { background: rgba(248,81,73,.15); color: var(--red); }
+.toggle { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+.toggle button { background: var(--panel2); color: var(--muted); border-radius: 0; font-weight: 500; }
+.toggle button.on { background: var(--accent); color: white; }
+.strat { display: flex; align-items: center; gap: 8px; padding: 6px 0; }
+.strat .styles { margin-left: auto; font-size: 11px; color: var(--muted); }
+.progress { height: 6px; background: var(--panel2); border-radius: 4px; overflow: hidden; }
+.progress > div { height: 100%; background: var(--accent); width: 0%; transition: width .3s; }
+.muted { color: var(--muted); }
+.toast { position: fixed; bottom: 20px; right: 20px; background: var(--panel2);
+  border: 1px solid var(--border); padding: 12px 16px; border-radius: 8px; max-width: 340px; }
+.scores { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.dot.on { background: var(--green); } .dot.off { background: var(--muted); }

@@ -1,0 +1,320 @@
+"""The shared decision pipeline: signal -> score -> risk -> order.
+
+This is the heart of the system and is deliberately broker-agnostic and
+time-source-agnostic, so the *exact same* logic runs in backtest, paper and
+live. It enforces the master safety rule: an order is placed ONLY when every
+gate passes; otherwise the setup is skipped and the reason is journalled.
+"""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Dict, List, Optional
+
+import pandas as pd
+
+from analytics.charges import ChargesModel
+from analytics.journal import TradeJournal
+from config.settings import AppConfig
+from data.instruments import InstrumentMaster
+from execution.execution_engine import ExecutionEngine
+from execution.position_manager import PositionManager
+from risk.risk_manager import RiskManager
+from signals.decision import DecisionEngine
+from signals.scoring import SignalScorer
+from strategies.base import Strategy, StrategyContext
+from utils.logger import get_logger
+from utils.types import ExitReason, Position, Signal, StrategyDecision, Trade
+
+logger = get_logger("pipeline")
+
+
+class TradingPipeline:
+    def __init__(
+        self,
+        cfg: AppConfig,
+        strategies: List[Strategy],
+        scorer: SignalScorer,
+        risk: RiskManager,
+        execution: ExecutionEngine,
+        positions: PositionManager,
+        instruments: InstrumentMaster,
+        journal: TradeJournal,
+        charges: Optional[ChargesModel] = None,
+        notifier=None,
+        *,
+        event_intel=None,
+        event_scorer=None,
+        intermarket=None,
+        context_engine=None,
+        decision_engine: Optional[DecisionEngine] = None,
+        event_store=None,
+    ):
+        self.cfg = cfg
+        self.strategies = strategies
+        self.scorer = scorer
+        self.risk = risk
+        self.execution = execution
+        self.positions = positions
+        self.instruments = instruments
+        self.journal = journal
+        self.charges = charges or ChargesModel()
+        self.notifier = notifier
+        self.trades: List[Trade] = []
+
+        # Intelligence layer (all optional — absence == legacy technical-only path).
+        self.event_intel = event_intel
+        self.event_scorer = event_scorer
+        self.intermarket = intermarket
+        self.context_engine = context_engine
+        self.decision_engine = decision_engine
+        self.event_store = event_store
+        self.intelligence_on = decision_engine is not None
+        self._strat_by_name = {s.name: s for s in strategies}
+
+    def attach_intelligence(self, bundle) -> None:
+        """Wire an IntelligenceBundle into an already-constructed pipeline."""
+        self.event_intel = bundle.event_intel
+        self.event_scorer = bundle.event_scorer
+        self.intermarket = bundle.intermarket
+        self.context_engine = bundle.context_engine
+        self.decision_engine = bundle.decision_engine
+        self.event_store = bundle.event_store
+        self.intelligence_on = bundle.decision_engine is not None
+
+    # ------------------------------------------------------------------
+    def on_bar(self, symbol: str, ctx: StrategyContext, available_margin: float,
+               api_healthy: bool = True) -> None:
+        """Evaluate one symbol on a freshly-closed bar."""
+        self.positions.on_bar_close(symbol)
+
+        # 1) Manage the existing position first (protective exits take priority).
+        self._manage_open(symbol, ctx.price, ctx.now, ctx)
+
+        # 2) Global kill switches.
+        open_pnl = self.positions.total_unrealized({symbol: ctx.price})
+        halt = self.risk.check_kill_switches(open_pnl, api_healthy)
+        if halt:
+            return
+
+        # 3) Session-time gate for *new* entries.
+        if not self.risk.can_open_new(ctx.now):
+            return
+        if self.positions.has(symbol):
+            return  # one position per symbol (no averaging/pyramiding)
+
+        # 4) Attach the market context + active events so strategies AND the
+        #    decision engine see the same synthesized picture (built once/bar).
+        self._attach_context(symbol, ctx)
+
+        # 5) Evaluate every strategy through the full decision funnel and keep
+        #    the highest-scoring *allowed* candidate.
+        best: Optional[Signal] = None
+        best_score = -1.0
+        for strat in self.strategies:
+            if not strat.enabled_now(ctx):
+                continue
+            try:
+                sig = strat.generate_signal(ctx)
+            except Exception as exc:  # noqa: BLE001 - one bad strat must not kill the loop
+                logger.exception("Strategy %s failed on %s: %s", strat.name, symbol, exc)
+                continue
+            if sig is None:
+                continue
+
+            decision = self._evaluate(strat, sig, ctx)
+            self._log_decision(decision)
+            if not decision.trade_allowed:
+                self.journal.record_skip(
+                    symbol, strat.name, "; ".join(decision.rejection_reasons),
+                    decision.final_signal_score,
+                )
+                continue
+            if decision.final_signal_score > best_score:
+                best, best_score = sig, decision.final_signal_score
+
+        if best is None:
+            return
+
+        self._try_open(best, available_margin, api_healthy)
+
+    # ------------------------------------------------------------------
+    def _attach_context(self, symbol: str, ctx: StrategyContext) -> None:
+        """Build market context + active events and attach to the ctx once/bar."""
+        if self.context_engine is not None:
+            try:
+                ctx.market_context = self.context_engine.build(ctx.now, ctx.index_frames)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("context build failed: %s", exc)
+        if self.event_intel is not None and self.cfg.events.enabled:
+            try:
+                ctx.events = self.event_intel.get_active_events(symbol, ctx.now)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("event fetch failed for %s: %s", symbol, exc)
+                ctx.events = []
+
+    def scan_symbol(self, symbol: str, ctx: StrategyContext) -> List[StrategyDecision]:
+        """Evaluate all strategies for one symbol WITHOUT placing/logging orders.
+
+        This is the screener's workhorse: it returns the full StrategyDecision for
+        every strategy that produced a signal (allowed or blocked), so callers can
+        rank the best opportunities across a whole universe. Pure read: no orders,
+        no journal writes, no feature persistence.
+        """
+        self._attach_context(symbol, ctx)
+        out: List[StrategyDecision] = []
+        for strat in self.strategies:
+            if not strat.enabled_now(ctx):
+                continue
+            try:
+                sig = strat.generate_signal(ctx)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("scan: %s failed on %s: %s", strat.name, symbol, exc)
+                continue
+            if sig is None:
+                continue
+            out.append(self._evaluate(strat, sig, ctx, persist=False))
+        return out
+
+    def _evaluate(self, strat: Strategy, sig: Signal, ctx: StrategyContext,
+                  persist: bool = True) -> StrategyDecision:
+        """Run technical + event + intermarket scoring -> composite decision."""
+        technical = self.scorer.score(sig)
+
+        # Legacy path: no intelligence wired -> technical-only decision.
+        if not self.intelligence_on:
+            return StrategyDecision(
+                strategy_name=strat.name, symbol=sig.symbol, base_signal=sig.side,
+                final_signal_score=sig.score, trade_allowed=technical.passed,
+                rejection_reasons=[] if technical.passed else [technical.reason],
+                signal=sig,
+            )
+
+        event_result = None
+        if self.event_scorer is not None and self.cfg.events.enabled:
+            event_result = self.event_scorer.score(sig.side, strat.name, ctx.events, ctx.now)
+
+        intermarket_result = None
+        if self.intermarket is not None and self.cfg.intermarket.enabled:
+            intermarket_result = self.intermarket.analyze(
+                sig.symbol, sig.side, ctx.now, symbol_df=ctx.df
+            )
+
+        decision = self.decision_engine.decide(
+            sig, technical, event_result, intermarket_result, ctx.market_context,
+            use_events=strat.use_events(), use_intermarket=strat.use_intermarket(),
+        )
+
+        # Persist event-derived features for audit/backtest reproducibility.
+        if persist and self.event_store is not None and event_result is not None:
+            self.event_store.record_feature({
+                "symbol": sig.symbol, "strategy": strat.name, "now": ctx.now.isoformat(),
+                "event_score": event_result.score, "blackout": event_result.blackout,
+                "aligned_bias": event_result.aligned_bias,
+                "events_considered": event_result.events_considered,
+            })
+        return decision
+
+    def _log_decision(self, decision: StrategyDecision) -> None:
+        """Audit line: why a trade was allowed or blocked (requirement 6)."""
+        self.journal.record_decision(decision.to_log())
+        verdict = "ALLOW" if decision.trade_allowed else "BLOCK"
+        logger.info(
+            "%s %s/%s final=%.1f [tech=%.0f ev=%.0f xm=%.0f liq=%.0f reg=%.0f risk=%.0f]%s",
+            verdict, decision.symbol, decision.strategy_name, decision.final_signal_score,
+            decision.scores.technical, decision.scores.event, decision.scores.intermarket,
+            decision.scores.liquidity, decision.scores.regime, decision.scores.risk,
+            (" :: " + "; ".join(decision.rejection_reasons)) if decision.rejection_reasons else "",
+        )
+
+    # ------------------------------------------------------------------
+    def _try_open(self, signal: Signal, available_margin: float, api_healthy: bool) -> None:
+        lot = self.instruments.lot_size(signal.symbol)
+        decision = self.risk.evaluate(
+            signal,
+            self.positions.open_positions(),
+            available_margin,
+            lot_size=lot,
+            now=signal.timestamp,
+        )
+        if not decision.approved:
+            self.journal.record_skip(signal.symbol, signal.strategy, decision.reason, signal.score)
+            return
+
+        signal.quantity = decision.quantity
+        pos = self.execution.open_position(signal, decision.quantity)
+        if pos is None:
+            self.journal.record_rejection(signal.symbol, "entry not filled",
+                                          {"strategy": signal.strategy})
+            return
+
+        self.positions.add(pos)
+        self.risk.record_fill()
+        self.journal.record_order({
+            "action": "OPEN", "symbol": pos.symbol, "side": pos.side.value,
+            "qty": pos.quantity, "price": pos.entry_price, "sl": pos.stop_loss,
+            "target": pos.target, "strategy": pos.strategy, "score": signal.score,
+        })
+        if self.notifier:
+            self.notifier.send(
+                f"OPEN {pos.side.value} {pos.symbol} x{pos.quantity} @ {pos.entry_price:.2f} "
+                f"SL {pos.stop_loss:.2f} TGT {pos.target:.2f} ({pos.strategy}, {signal.score:.0f})"
+            )
+
+    # ------------------------------------------------------------------
+    def _manage_open(self, symbol: str, price: float, now: datetime,
+                     ctx: Optional[StrategyContext] = None) -> None:
+        pos = self.positions.get(symbol)
+        if pos is None or not pos.is_open:
+            return
+
+        atr_val = None
+        if ctx is not None and "atr" in ctx.meta:
+            atr_val = ctx.meta.get("atr")
+
+        prev_stop = pos.effective_stop
+        reason = self.positions.evaluate_exit(pos, price, now, atr=atr_val)
+
+        # If trailing tightened the stop, push the modification to the broker.
+        if reason is None and pos.effective_stop != prev_stop:
+            self.execution.update_stop(pos, pos.effective_stop)
+            return
+
+        if reason is None:
+            return
+
+        closed = self.execution.flatten(pos, reason, price=price, now=now)
+        self._book(closed)
+
+    def _book(self, pos: Position) -> None:
+        gross = pos.realized_pnl()
+        charges = self.charges.round_trip(pos.entry_price, pos.exit_price,
+                                          pos.quantity, pos.product)
+        trade = Trade(
+            symbol=pos.symbol, side=pos.side, strategy=pos.strategy,
+            quantity=pos.quantity, entry_price=pos.entry_price,
+            exit_price=pos.exit_price, entry_time=pos.entry_time,
+            exit_time=pos.exit_time, stop_loss=pos.stop_loss, target=pos.target,
+            exit_reason=pos.exit_reason, score=0.0, pnl=gross, charges=charges,
+        )
+        self.trades.append(trade)
+        self.journal.record_trade(trade)
+        self.risk.record_trade_result(trade.net_pnl)
+        self.positions.remove(pos.symbol)
+        self.journal.record_order({
+            "action": "CLOSE", "symbol": pos.symbol, "price": pos.exit_price,
+            "reason": pos.exit_reason.value, "pnl": round(trade.net_pnl, 2),
+        })
+        if self.notifier:
+            self.notifier.send(
+                f"CLOSE {pos.symbol} @ {pos.exit_price:.2f} ({pos.exit_reason.value}) "
+                f"net {trade.net_pnl:+.0f}"
+            )
+
+    # ------------------------------------------------------------------
+    def force_flatten_all(self, prices: Dict[str, float], now: datetime,
+                          reason: ExitReason = ExitReason.SQUARE_OFF) -> None:
+        """End-of-day / kill-switch square-off of everything."""
+        for pos in list(self.positions.open_positions()):
+            price = prices.get(pos.symbol, pos.current_price)
+            closed = self.execution.flatten(pos, reason, price=price, now=now)
+            self._book(closed)

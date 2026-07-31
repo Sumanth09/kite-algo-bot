@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kite Algo Bot — Dashboard</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+</head>
+<body>
+  <header>
+    <h1>⚡ Kite Algo Bot</h1>
+    <span class="badge" id="styleBadge">style: —</span>
+    <span class="badge" id="sessionBadge"><span class="dot off"></span> idle</span>
+    <div class="tabs">
+      <div class="tab active" data-view="setup">Setup</div>
+      <div class="tab" data-view="backtest">Backtest</div>
+      <div class="tab" data-view="live">Paper / Live</div>
+    </div>
+  </header>
+
+  <main>
+    <!-- ================= SETUP ================= -->
+    <section class="view active" id="view-setup">
+      <div class="grid cols-2">
+        <div class="card">
+          <h3>Strategy style</h3>
+          <div class="toggle" id="styleToggle">
+            <button data-style="intraday" class="on">Intraday (MIS)</button>
+            <button data-style="swing">Swing (CNC, daily)</button>
+          </div>
+          <p class="muted" id="styleHint" style="margin-top:10px"></p>
+
+          <label>Capital (₹)</label>
+          <input type="number" id="cfgCapital" />
+
+          <label>Universe (comma-separated symbols)</label>
+          <textarea id="cfgUniverse"></textarea>
+        </div>
+
+        <div class="card">
+          <h3>Risk & thresholds</h3>
+          <div class="grid cols-2">
+            <div><label>Max risk / trade (%)</label><input type="number" step="0.1" id="cfgRiskPer" /></div>
+            <div><label>Max daily loss (%)</label><input type="number" step="0.1" id="cfgDailyLoss" /></div>
+            <div><label>Max open positions</label><input type="number" id="cfgMaxPos" /></div>
+            <div><label>Min technical score</label><input type="number" id="cfgMinScore" /></div>
+            <div><label>Min final score</label><input type="number" id="cfgMinFinal" /></div>
+          </div>
+          <div class="row" style="margin-top:12px">
+            <label style="margin:0"><input type="checkbox" id="cfgEvents" style="width:auto" /> Event intelligence</label>
+            <label style="margin:0"><input type="checkbox" id="cfgInter" style="width:auto" /> Intermarket</label>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid cols-2" style="margin-top:16px">
+        <div class="card">
+          <h3>Strategies</h3>
+          <div id="stratList"></div>
+        </div>
+        <div class="card">
+          <h3>Zerodha login (for live)</h3>
+          <p class="muted">Access tokens expire daily. Generate the login URL, log in, paste the <code>request_token</code> from the redirect, then exchange.</p>
+          <button class="secondary" id="btnAuthUrl">Get login URL</button>
+          <div id="authUrlBox" style="margin-top:8px"></div>
+          <label>request_token</label>
+          <input id="reqToken" placeholder="paste request_token" />
+          <button id="btnAuthToken" style="margin-top:10px">Exchange & save token</button>
+          <div id="authMsg" class="muted" style="margin-top:8px"></div>
+        </div>
+      </div>
+
+      <div class="row" style="margin-top:16px">
+        <button id="btnApply">Apply settings</button>
+        <button class="secondary" id="btnSave">Save to config.yaml</button>
+        <span class="muted" id="setupMsg"></span>
+      </div>
+    </section>
+
+    <!-- ================= BACKTEST ================= -->
+    <section class="view" id="view-backtest">
+      <div class="card">
+        <h3>Run backtest (synthetic data + events + drivers)</h3>
+        <div class="row">
+          <div><label>Style</label>
+            <select id="btStyle"><option value="">(use setup)</option>
+              <option value="intraday">intraday</option><option value="swing">swing</option></select></div>
+          <div><label>Days</label><input type="number" id="btDays" value="60" style="width:100px" /></div>
+          <label style="margin-top:22px"><input type="checkbox" id="btWf" style="width:auto" /> walk-forward</label>
+          <button id="btnBacktest" style="margin-top:16px">Run backtest</button>
+          <span class="muted" id="btMsg" style="margin-top:16px"></span>
+        </div>
+      </div>
+
+      <div id="btResults" style="display:none; margin-top:16px">
+        <div class="grid cols-4" id="btMetrics"></div>
+        <div class="grid cols-2" style="margin-top:16px">
+          <div class="card"><h3>Equity curve</h3><canvas id="btChart" height="160"></canvas></div>
+          <div class="card"><h3>By strategy</h3><div class="scroll"><table id="btStratTable"></table></div></div>
+        </div>
+        <div class="card" style="margin-top:16px"><h3>Trades</h3>
+          <div class="scroll"><table id="btTrades"></table></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= LIVE / PAPER ================= -->
+    <section class="view" id="view-live">
+      <div class="card">
+        <h3>Session control</h3>
+        <div class="row">
+          <div><label>Data feed</label>
+            <select id="sesData">
+              <option value="sim">Simulated (offline)</option>
+              <option value="live">Live (Kite)</option>
+            </select></div>
+          <div><label>Execution</label>
+            <select id="sesMode">
+              <option value="paper">Paper (no real orders)</option>
+              <option value="live">Live (real orders)</option>
+            </select></div>
+          <div><label>Style</label>
+            <select id="sesStyle"><option value="">(use setup)</option>
+              <option value="intraday">intraday</option><option value="swing">swing</option></select></div>
+          <div id="simOpts" class="row" style="gap:10px">
+            <div><label>Days (sim)</label><input type="number" id="sesDays" value="30" style="width:80px" /></div>
+            <div><label>Speed (s/bar)</label><input type="number" step="0.01" id="sesSpeed" value="0.02" style="width:80px" /></div>
+          </div>
+          <button id="btnStart" style="margin-top:16px">Start</button>
+          <button class="danger" id="btnStop" style="margin-top:16px" disabled>Stop</button>
+        </div>
+        <p class="muted" id="modeHint" style="margin:10px 0 0"></p>
+        <div class="row" style="margin-top:8px">
+          <button class="secondary" id="btnKiteTest">Test Kite connection</button>
+          <span id="kiteTestMsg" class="muted"></span>
+        </div>
+        <div id="feedStatus" style="margin-top:8px"></div>
+        <div class="progress" style="margin-top:12px"><div id="sesProgress"></div></div>
+        <div id="killBox" style="margin-top:8px"></div>
+      </div>
+
+      <div class="grid cols-4" style="margin-top:16px" id="liveMetrics"></div>
+
+      <div class="grid cols-2" style="margin-top:16px">
+        <div class="card"><h3>Open positions</h3><div class="scroll"><table id="livePositions"></table></div></div>
+        <div class="card"><h3>Recent decisions (allow / block + scores)</h3>
+          <div class="scroll"><table id="liveDecisions"></table></div></div>
+      </div>
+
+      <div class="card" style="margin-top:16px"><h3>Closed trades</h3>
+        <div class="scroll"><table id="liveTrades"></table></div></div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast" style="display:none"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

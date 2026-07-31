@@ -1,0 +1,18 @@
+# Core
+pandas>=2.0
+numpy>=1.24
+PyYAML>=6.0
+python-dotenv>=1.0
+
+# Broker (live/paper live data). Optional for backtest-only use.
+kiteconnect>=4.2
+
+# Alerts (optional)
+requests>=2.31
+
+# Web dashboard
+fastapi>=0.110
+uvicorn>=0.29
+
+# Dev / tests
+pytest>=7.4

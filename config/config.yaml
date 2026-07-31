@@ -1,0 +1,196 @@
+# =====================================================================
+# Kite Algo Bot — main configuration
+# Secrets (API keys, tokens) live in .env, NOT here.
+# =====================================================================
+
+# backtest | paper | live   (live also needs ALLOW_LIVE=true in .env)
+mode: paper
+
+# intraday | swing
+#   intraday -> minute bars, MIS, auto square-off same day (7 intraday strategies)
+#   swing    -> daily bars, CNC delivery, multi-day holds (3 swing strategies)
+style: intraday
+
+capital: 200000            # deployable capital in INR
+bar_interval: minute        # Kite historical interval: minute/3minute/5minute/...
+log_level: INFO
+
+# Tradable universe — favour liquid large-caps + index instruments.
+universe:
+  - RELIANCE
+  - HDFCBANK
+  - ICICIBANK
+  - INFY
+  - TCS
+  - SBIN
+  - AXISBANK
+  - KOTAKBANK
+  - LT
+  - BHARTIARTL
+
+index_symbols:
+  - NIFTY 50
+  - NIFTY BANK
+
+# --------------------------- Risk ------------------------------------
+risk:
+  max_risk_per_trade_pct: 0.5      # % of capital risked per trade
+  max_daily_loss_pct: 3.0
+  max_drawdown_pct: 6.0            # equity-peak drawdown kill switch
+  max_open_positions: 4
+  max_exposure_per_theme_pct: 40.0
+  max_capital_deployed_pct: 80.0
+  max_consecutive_losses: 3
+  max_slippage_pct: 0.3
+  min_risk_reward: 1.5
+  no_averaging_down: true
+
+# ------------------------- Execution ---------------------------------
+execution:
+  product: MIS                     # MIS | CNC | NRML
+  use_slm_for_stops: true          # protective SL-M orders
+  entry_order_type: LIMIT          # avoid naked MARKET entries
+  limit_offset_pct: 0.05           # marketable-limit buffer
+  max_orders_per_second: 3.0
+  max_orders_per_day: 200
+  order_retry: 3
+
+# -------------------------- Session ----------------------------------
+session:
+  no_new_trades_after: "14:45"
+  square_off_time: "15:15"
+  avoid_first_minutes: 5
+  expiry_day_caution: true
+
+# -------------------------- Scoring ----------------------------------
+scoring:
+  min_score_to_trade: 65.0         # 0..100
+  weights:
+    trend_alignment: 0.18
+    volume_confirmation: 0.14
+    vwap_alignment: 0.12
+    index_confirmation: 0.12
+    breakout_quality: 0.12
+    candle_quality: 0.08
+    time_of_day: 0.06
+    volatility_regime: 0.08
+    liquidity_quality: 0.05
+    risk_reward: 0.05
+
+# ------------------------- Strategies --------------------------------
+# Toggle strategies on/off and override their parameters here.
+# Per-strategy intelligence switches:
+#   use_events        -> event score feeds this strategy's final score
+#   use_intermarket   -> cross-market confirmation feeds the final score
+#   event_driven      -> strategy may trade around events (exempt from blackout veto)
+# (Safety vetoes — blackout / strong contradiction — still apply globally when
+#  the modules are enabled; the switches only control the confidence blend.)
+strategies:
+  orb:
+    enabled: true
+    params: {opening_range_minutes: 15, min_rvol: 1.5, atr_stop_mult: 1.0, target_rr: 2.0,
+             use_events: true, use_intermarket: true, event_driven: false}
+  vwap_pullback:
+    enabled: true
+    params: {trend_ema: 20, atr_stop_mult: 1.2, target_rr: 1.8, max_dist_atr: 0.5,
+             use_events: true, use_intermarket: true, event_driven: false}
+  index_trend:
+    enabled: true
+    params: {fast_ema: 9, slow_ema: 21, adx_min: 20, atr_stop_mult: 1.5, target_rr: 2.0,
+             use_events: false, use_intermarket: true, event_driven: false}
+  gap_and_go:
+    enabled: true
+    # Momentum-on-news: allowed to trade around events.
+    params: {min_gap_pct: 1.0, max_gap_pct: 6.0, min_rvol: 2.0, atr_stop_mult: 1.0, target_rr: 2.0,
+             use_events: true, use_intermarket: true, event_driven: true}
+  mean_reversion:
+    enabled: true
+    params: {rsi_period: 2, rsi_buy: 10, rsi_sell: 90, trend_sma: 200, atr_stop_mult: 1.5, target_rr: 1.5,
+             use_events: true, use_intermarket: true, event_driven: false}
+  atr_trend:
+    enabled: true
+    params: {ema_period: 20, atr_period: 14, atr_stop_mult: 2.0, target_rr: 2.5,
+             use_events: true, use_intermarket: true, event_driven: false}
+  breakout:
+    enabled: true
+    params: {lookback: 20, min_rvol: 1.8, atr_stop_mult: 1.2, target_rr: 2.0,
+             use_events: true, use_intermarket: true, event_driven: false}
+
+  # ---- Swing strategies (only run when style: swing) ----
+  swing_pullback:
+    enabled: true
+    params: {trend_ema: 50, pullback_ema: 20, atr_stop_mult: 1.5, target_rr: 2.5,
+             swing_lookback: 10, use_events: true, use_intermarket: true, event_driven: false}
+  swing_breakout:
+    enabled: true
+    params: {lookback: 20, min_rvol: 1.3, atr_stop_mult: 1.5, target_rr: 3.0,
+             use_events: true, use_intermarket: true, event_driven: false}
+  swing_momentum:
+    enabled: true
+    params: {fast_ema: 20, slow_ema: 50, adx_min: 18, atr_stop_mult: 2.0, target_rr: 3.0,
+             use_events: true, use_intermarket: true, event_driven: false}
+
+# ------------------------- Swing style -------------------------------
+swing:
+  bar_interval: day       # daily candles
+  product: CNC            # delivery; positions carry overnight
+  max_hold_days: 15       # time stop in trading days
+  trail_trigger_r: 1.0    # start trailing after +1R
+  trail_give_back_r: 1.0  # trail 1R behind the extreme
+
+# --------------------- Event intelligence ----------------------------
+events:
+  enabled: true
+  sources: [csv, synthetic]        # add "nse" for best-effort live disclosures
+  csv_path: data/events/events.csv
+  horizon_minutes: 1440
+  severity_floor: 60.0             # min severity to trigger a blackout
+  relevance_floor: 60.0
+  refresh_seconds: 300
+  event_driven_strategies: [gap_and_go]
+  # Blackout windows (minutes) BEFORE an event, by event_type:
+  pre_blackout_minutes:
+    earnings_announcement: 1440
+    financial_results: 1440
+    earnings_call: 180
+    board_meeting: 360
+    macro_event: 120
+    default: 45
+  post_blackout_minutes:
+    financial_results: 60
+    earnings_call: 45
+    default: 20
+
+# ------------------ Cross-market / intermarket -----------------------
+intermarket:
+  enabled: true
+  lookback: 60
+  contradiction_threshold: 25.0    # intermarket_score <= this -> veto the trade
+  drivers: [NIFTY 50, NIFTY BANK, USDINR, CRUDEOIL, GOLD, INDIAVIX, GLOBAL_EQ]
+  # LIVE DATA: indices (NIFTY 50 / NIFTY BANK) resolve automatically from the NSE
+  # feed. Other drivers live on other Kite segments — map canonical name ->
+  # "EXCHANGE:TRADINGSYMBOL" (use the CURRENT active contract; these roll monthly):
+  #   CDS = currency, MCX = commodities, NFO = index/stock F&O.
+  # Unmapped drivers are simply skipped (the analyzer degrades gracefully).
+  kite_symbol_map: {}
+  # Example (update the contract months before use):
+  # kite_symbol_map:
+  #   USDINR:   "CDS:USDINR25JULFUT"
+  #   CRUDEOIL: "MCX:CRUDEOIL25JULFUT"
+  #   GOLD:     "MCX:GOLDM25AUGFUT"
+  #   INDIAVIX: "NSE:INDIA VIX"
+
+# ------------------ Final composite decision -------------------------
+decision:
+  min_final_score: 60.0
+  block_on_event_blackout: true
+  block_on_contradictory_intermarket: true
+  event_risk_block_enabled: true
+  block_event_risk_level: high     # skip fresh entries when event risk >= this
+  weights:                         # must combine the six sub-scores
+    technical: 0.40
+    event: 0.15
+    intermarket: 0.15
+    liquidity: 0.10
+    regime: 0.12
+    risk: 0.08
