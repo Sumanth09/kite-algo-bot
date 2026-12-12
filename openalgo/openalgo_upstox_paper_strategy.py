@@ -262,7 +262,7 @@ def close_position(state, symbol, price, reason, score=0, strategy=""):
              symbol, pos["qty"], exit_price, pnl, reason)
 
 
-def process_symbol(state, symbol, df, prices):
+def process_symbol(state, symbol, df, prices, risk_blocked=False):
     if df is None or df.empty:
         return
     price = float(df.close.iloc[-1])
@@ -278,6 +278,8 @@ def process_symbol(state, symbol, df, prices):
             close_position(state, symbol, price, "TIME_EXIT")
         return
 
+    if risk_blocked:
+        return
     signal_data = evaluate(df)
     if not signal_data or signal_data["score"] < MIN_SCORE:
         return
@@ -333,12 +335,19 @@ def main():
                 continue
 
             prices = {}
+            equity_before_scan = mark_to_market(state, {})[0]
+            daily_loss_limit = float(state.get("day_start_equity", STARTING_CAPITAL)) * MAX_DAILY_LOSS_PCT / 100
+            drawdown_limit = float(state.get("equity_peak", STARTING_CAPITAL)) * MAX_DRAWDOWN_PCT / 100
+            risk_blocked = (float(state.get("day_start_equity", STARTING_CAPITAL)) - equity_before_scan >= daily_loss_limit or
+                            float(state.get("equity_peak", STARTING_CAPITAL)) - equity_before_scan >= drawdown_limit)
+            if risk_blocked:
+                log.warning("PAPER risk kill-switch active; no new entries this scan.")
             for symbol in SYMBOLS:
                 if STOP:
                     break
                 try:
                     bars = fetch_bars(client, symbol)
-                    process_symbol(state, symbol, bars, prices)
+                    process_symbol(state, symbol, bars, prices, risk_blocked=risk_blocked)
                 except Exception:
                     log.exception("Symbol scan failed: %s", symbol)
 
