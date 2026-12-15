@@ -79,7 +79,7 @@ def create_app(service: BotService) -> FastAPI:
                                      body.days, body.speed)
 
     @app.get("/api/upstox/test")
-    def kite_test():
+    def upstox_test():
         return service.test_upstox()
 
     @app.post("/api/session/stop")
