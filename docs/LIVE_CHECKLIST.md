@@ -14,8 +14,8 @@ capital → scale slowly.
 - [ ] Read and understood every gate in `risk/risk_manager.py`.
 
 ## Account & API
-- [ ] Kite Connect subscription active; app key/secret correct in `.env`.
-- [ ] Fresh `KITE_ACCESS_TOKEN` generated **today** (`python main.py auth`).
+- [ ] Upstox API subscription active; app key/secret correct in `.env`.
+- [ ] Fresh `UPSTOX_ACCESS_TOKEN` generated **today** (`python main.py auth`).
 - [ ] Sufficient margin/funds in the account for the configured `capital`.
 - [ ] Static-IP VM (or reliable machine), clock synced, supervised process.
 
@@ -42,14 +42,14 @@ capital → scale slowly.
 ## During the session
 - [ ] Alerts arriving (Telegram/email) for opens/closes/kill switches.
 - [ ] Watching `logs/` heartbeat (equity, open risk).
-- [ ] Ready to **manually flatten in the Kite console** if anything looks wrong.
+- [ ] Ready to **manually flatten in the Upstox console** if anything looks wrong.
 
 ## Kill / abort
 - [ ] Know how to stop the process (`Ctrl-C` / `systemctl stop`) — it attempts a
       clean square-off on shutdown.
-- [ ] Know how to flatten positions manually from Kite if the bot is unreachable.
+- [ ] Know how to flatten positions manually from Upstox if the bot is unreachable.
 
 ## After the session
-- [ ] Reconcile bot trades vs. Kite tradebook.
+- [ ] Reconcile bot trades vs. Upstox tradebook.
 - [ ] Review `trades_*.csv`, `risk_events_*.jsonl`, equity curve.
 - [ ] Note deviations; adjust config, not emotions.
