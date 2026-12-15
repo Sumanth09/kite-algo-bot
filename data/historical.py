@@ -92,8 +92,7 @@ def load_universe(loader, symbols, start, end, interval="minute") -> Dict[str, p
     out: Dict[str, pd.DataFrame] = {}
     for sym in symbols:
         try:
-            df = loader.load(sym, start, end, interval) if hasattr(loader, "token") \
-                else loader.load(sym, start, end)
+            df = loader.load(sym, start, end, interval)
         except TypeError:
             df = loader.load(sym, start, end)
         if not df.empty:
