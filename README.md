@@ -1,9 +1,9 @@
-# Kite Algo Bot
+# Upstox Algo Bot
 
-![Python](https://img.shields.io/badge/Python_3.9+-3776ab?logo=python&logoColor=white) ![Zerodha Kite Connect](https://img.shields.io/badge/Zerodha-Kite_Connect-ff5722) ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg) ![Backtest | Paper | Live](https://img.shields.io/badge/modes-backtest_·_paper_·_live-blue)
+![Python](https://img.shields.io/badge/Python_3.9+-3776ab?logo=python&logoColor=white) ![Upstox Developer API](https://img.shields.io/badge/Upstox-Upstox_Connect-ff5722) ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg) ![Backtest | Paper | Live](https://img.shields.io/badge/modes-backtest_·_paper_·_live-blue)
 
 A production-grade, **rule-based** automated trading system for the Indian
-equity market, built around the **Zerodha Kite Connect** API. It monitors live
+equity market, built around the **Upstox Developer API** API. It monitors live
 market data, detects high-probability setups, and — when *every* risk and
 compliance gate passes — places entry, protective stop-loss, target, and exit
 orders on its own. It supports **backtesting, paper trading, and live trading**
@@ -23,7 +23,7 @@ setup → backtest → execution. UI guide: [`docs/WEBUI.md`](docs/WEBUI.md).
 ## Why this design is safe by default
 
 - **Live mode cannot start by accident.** It requires `mode: live` in the
-  config **and** `ALLOW_LIVE=true` in `.env` **and** valid Kite credentials.
+  config **and** `ALLOW_LIVE=true` in `.env` **and** valid Upstox credentials.
   Miss any one and it silently downgrades to paper with a loud warning.
 - **The same code runs in backtest, paper and live** (`engine/pipeline.py`), so
   what you validate is what trades.
@@ -38,7 +38,7 @@ setup → backtest → execution. UI guide: [`docs/WEBUI.md`](docs/WEBUI.md).
 
 ```
                  ┌──────────────┐   ticks/bars   ┌────────────────────┐
-Kite WebSocket ─▶│ MarketData   │───────────────▶│  TradingPipeline    │
+Upstox market feed ─▶│ MarketData   │───────────────▶│  TradingPipeline    │
  / CSV / synth   │  Engine      │                │  (shared core)      │
                  └──────────────┘                │  1 strategies       │
                                                  │  2 signal scoring   │
@@ -47,14 +47,14 @@ Kite WebSocket ─▶│ MarketData   │─────────────
                                                  └─────────┬──────────┘
    Backtester ─┐                                           │ orders
    Orchestrator├─▶ same pipeline ◀───────────── BrokerBase ┤
-   (paper/live)┘                          (Kite | Paper)   ▼
+   (paper/live)┘                          (Upstox | Paper)   ▼
                                                      Journal / Reports / Alerts
 ```
 
 | Layer | Module | Responsibility |
 |-------|--------|----------------|
 | Config | `config/settings.py` | Typed config, secrets from env, **live-guard** |
-| Broker | `broker/kite_client.py`, `broker/paper_broker.py` | Orders, throttling, retries, fills |
+| Broker | `broker/upstox_client.py`, `broker/paper_broker.py` | Orders, throttling, retries, fills |
 | Data | `data/market_data.py`, `data/historical.py`, `data/instruments.py` | Live ticks→candles, history, tick/lot sizes |
 | Strategies | `strategies/*.py` | 7 rule-based setups + shared feature builders |
 | Scoring | `signals/scoring.py` | Weighted 0–100 technical conviction score |
@@ -81,10 +81,10 @@ is written to `logs/decisions_<run>.jsonl`. Full details in
 ## Quick start
 
 ```bash
-cd kite-algo-bot
+cd upstox-algo-bot
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env          # fill in Kite keys later; not needed for backtest
+cp .env.example .env          # fill in Upstox credentials later; not needed for backtest
 
 # 0) Web dashboard — setup -> backtest -> paper/live, all in the browser
 python main.py web            # then open http://127.0.0.1:8000
@@ -111,8 +111,8 @@ pytest -q
 
 ## Going live (short version — read the full guides first)
 
-1. `python main.py auth` → generate today's `KITE_ACCESS_TOKEN`, paste into `.env`.
-2. In `.env`: set `ALLOW_LIVE=true` and real `KITE_API_KEY`/`KITE_API_SECRET`.
+1. Open the dashboard → Setup → Connect Upstox. Complete OAuth; the server saves the access token.
+2. In `.env`: set `ALLOW_LIVE=true` and real `UPSTOX_API_KEY`/`UPSTOX_API_SECRET`.
 3. In `config/config.yaml`: set `mode: live`, review `risk:` and `universe:`.
 4. `python main.py live --config config/config.yaml`
 
@@ -152,7 +152,7 @@ main.py  replay.py  requirements.txt  .env.example
 ## License / disclaimer
 
 Provided as-is for educational and personal-automation use. Not investment
-advice. Verify NSE holidays, lot sizes, charges, and Kite API terms before
+advice. Verify NSE holidays, lot sizes, charges, and Upstox API terms before
 trading real money.
 
 
