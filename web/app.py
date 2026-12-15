@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from fastapi import FastAPI
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -43,12 +43,8 @@ class ScanReq(BaseModel):
     top_n: int = 15
 
 
-class TokenReq(BaseModel):
-    request_token: str
-
-
 def create_app(service: BotService) -> FastAPI:
-    app = FastAPI(title="Kite Algo Bot Dashboard")
+    app = FastAPI(title="Upstox Algo Bot Dashboard")
 
     @app.get("/")
     def index():
@@ -82,9 +78,9 @@ def create_app(service: BotService) -> FastAPI:
         return service.start_session(body.mode, body.data_feed, body.style,
                                      body.days, body.speed)
 
-    @app.get("/api/kite/test")
+    @app.get("/api/upstox/test")
     def kite_test():
-        return service.test_kite()
+        return service.test_upstox()
 
     @app.post("/api/session/stop")
     def session_stop():
@@ -106,14 +102,19 @@ def create_app(service: BotService) -> FastAPI:
     def events(limit: int = 100):
         return service.events(limit)
 
-    # ---- kite auth ----
+    # ---- Upstox OAuth ----
     @app.get("/api/auth/url")
     def auth_url():
-        return service.kite_login_url()
+        return service.upstox_login_url()
 
-    @app.post("/api/auth/token")
-    def auth_token(body: TokenReq):
-        return service.kite_exchange_token(body.request_token)
+    @app.get("/api/auth/callback", response_class=HTMLResponse)
+    def auth_callback(code: str = "", state: str = "", error: str = ""):
+        if error:
+            return HTMLResponse(f"<h2>Upstox login failed</h2><p>{error}</p>", status_code=400)
+        result=service.upstox_oauth_callback(code,state)
+        if result.get("ok"):
+            return HTMLResponse("<h2>Upstox connected successfully.</h2><p>You can close this tab and return to the bot dashboard.</p>")
+        return HTMLResponse(f"<h2>Upstox connection failed</h2><p>{result.get('error','Unknown error')}</p>",status_code=400)
 
     if _STATIC.exists():
         app.mount("/static", StaticFiles(directory=str(_STATIC)), name="static")
