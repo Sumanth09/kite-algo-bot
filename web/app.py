@@ -27,6 +27,17 @@ class BacktestReq(BaseModel):
     days: int = 60
     walkforward: bool = False
     folds: int = 4
+    data_source: str = "synthetic"
+    data_interval: Optional[str] = None
+    data_start: Optional[str] = None
+    data_end: Optional[str] = None
+
+
+class HistoryDownloadReq(BaseModel):
+    start_date: str
+    end_date: str
+    interval: str = "minute"
+    symbols: Optional[list[str]] = None
 
 
 class SessionReq(BaseModel):
@@ -66,11 +77,25 @@ def create_app(service: BotService) -> FastAPI:
     # ---- backtest ----
     @app.post("/api/backtest")
     def backtest(body: BacktestReq):
-        return service.start_backtest(body.style, body.days, body.walkforward, body.folds)
+        return service.start_backtest(body.style, body.days, body.walkforward, body.folds, body.data_source, body.data_interval, body.data_start, body.data_end)
+
+    @app.post("/api/backtest/cancel")
+    def backtest_cancel():
+        return service.cancel_backtest()
 
     @app.get("/api/backtest/status")
     def backtest_status():
         return service.backtest_status()
+
+    # ---- persistent historical OHLCV cache ----
+    @app.post("/api/history/download")
+    def history_download(body: HistoryDownloadReq):
+        return service.start_history_download(body.start_date, body.end_date,
+                                              body.interval, body.symbols)
+
+    @app.get("/api/history/status")
+    def history_status():
+        return service.history_status()
 
     # ---- session (paper/live) ----
     @app.post("/api/session/start")

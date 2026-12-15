@@ -16,8 +16,10 @@ from __future__ import annotations
 import json
 import os
 import threading
-from datetime import datetime, timedelta
+import time
+from datetime import datetime, timedelta, time as clock_time
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from typing import Any, Dict, List, Optional
 
 import yaml
@@ -25,6 +27,7 @@ import yaml
 from config.settings import AppConfig, load_config
 from utils.logger import get_logger
 from utils.types import Mode
+from data.history_store import HistoricalDataStore
 
 logger = get_logger("web_service")
 
@@ -42,21 +45,77 @@ class BotService:
         # session state
         self._orch = None
         self._session_thread: Optional[threading.Thread] = None
+        self._session_starting = False
         self._stop_flag = False
+        # In-process daily scheduler: paper execution only, using live Upstox data.
+        self._scheduler_tz = ZoneInfo("Asia/Kolkata")
+        self._scheduler_state: Dict[str, Any] = {
+            "enabled": True, "start_time": "09:10", "last_started_date": None,
+            "last_error": None, "mode": "paper", "data_feed": "live",
+        }
+        self._scheduler_thread: Optional[threading.Thread] = None
         self._session_meta: Dict[str, Any] = {"active": False}
         self._progress = 0.0
 
         # backtest state
         self._bt_thread: Optional[threading.Thread] = None
+        self._bt_cancel = threading.Event()
         self._bt_running = False
         self._bt_result: Optional[Dict[str, Any]] = None
         self._bt_error: Optional[str] = None
+        self._bt_progress: Dict[str, Any] = {"percent": 0, "stage": "Idle", "activity": [], "updated_at": None, "processed": 0, "total": 0}
+        self._bt_stage_started_monotonic = time.monotonic()
+
+        # Persistent Upstox OHLCV cache + asynchronous download state.
+        self._history_store = HistoricalDataStore()
+        self._history_lock = threading.Lock()
+        self._history_running = False
+        self._history_error: Optional[str] = None
+        self._history_progress: Dict[str, Any] = {"running": False, "stage": "Idle", "processed": 0, "total": 0}
 
         # screener state
         self._scan_thread: Optional[threading.Thread] = None
         self._scan_running = False
         self._scan_result: Optional[Dict[str, Any]] = None
         self._scan_error: Optional[str] = None
+
+        # Start only after all service state has been initialised.
+        self._scheduler_thread = threading.Thread(
+            target=self._auto_session_scheduler, name="daily-paper-scheduler", daemon=True
+        )
+        self._scheduler_thread.start()
+
+    def _auto_session_scheduler(self) -> None:
+        """Start paper-on-live-data once each NSE trading day at/after 09:10 IST.
+
+        Retries while the market is open if Upstox has not yet been re-authorized.
+        The scheduler is intentionally in-process and never enables live orders.
+        """
+        from utils.market_calendar import is_trading_day
+
+        while True:
+            try:
+                now = datetime.now(self._scheduler_tz)
+                today = now.date().isoformat()
+                in_start_window = clock_time(9, 10) <= now.time() < clock_time(15, 20)
+                if (is_trading_day(now.date()) and in_start_window
+                        and self._scheduler_state.get("last_started_date") != today
+                        and not self._session_meta.get("active")
+                        and not self._session_starting):
+                    result = self.start_session(mode="paper", data_feed="live")
+                    if result.get("ok"):
+                        self._scheduler_state["last_started_date"] = today
+                        self._scheduler_state["last_error"] = None
+                        logger.info("Daily paper session scheduled for %s IST.", today)
+                    else:
+                        message = result.get("error", "Unable to start scheduled paper session.")
+                        if message != self._scheduler_state.get("last_error"):
+                            logger.warning("Daily paper scheduler: %s", message)
+                        self._scheduler_state["last_error"] = message
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Daily paper scheduler failed")
+                self._scheduler_state["last_error"] = str(exc)
+            threading.Event().wait(15)
 
     # ==================================================================
     # Config
@@ -121,33 +180,199 @@ class BotService:
                 cfg.strategies[name]["enabled"] = bool(enabled)
 
     # ==================================================================
+    # Historical market-data cache
+    # ==================================================================
+    def start_history_download(self, start_date: str, end_date: str,
+                               interval: str = "minute",
+                               symbols: Optional[List[str]] = None) -> Dict[str, Any]:
+        if self._history_running:
+            return {"ok": False, "error": "A historical-data download is already running."}
+        allowed = {"minute", "3minute", "5minute", "10minute", "15minute",
+                   "30minute", "60minute", "day"}
+        if interval not in allowed:
+            return {"ok": False, "error": "Unsupported candle interval."}
+        try:
+            start = datetime.fromisoformat(start_date)
+            end = datetime.fromisoformat(end_date)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Enter valid start and end dates (YYYY-MM-DD)."}
+        if start >= end:
+            return {"ok": False, "error": "Start date must be before end date."}
+        if (end - start).days > 730:
+            return {"ok": False, "error": "A single download is limited to a 2-year date range."}
+        cfg = self.load_app_config("paper")
+        requested = [str(s).strip().upper() for s in (symbols or (cfg.universe + cfg.index_symbols)) if str(s).strip()]
+        requested = list(dict.fromkeys(requested))
+        if not requested:
+            return {"ok": False, "error": "Select at least one symbol."}
+        if len(requested) > 100:
+            return {"ok": False, "error": "Download up to 100 symbols at a time."}
+        token = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
+        if not token:
+            return {"ok": False, "error": "Upstox is not connected. Connect Upstox first."}
+        with self._history_lock:
+            if self._history_running:
+                return {"ok": False, "error": "A historical-data download is already running."}
+            self._history_running = True
+            self._history_error = None
+            self._history_progress = {
+                "running": True, "stage": "Starting", "processed": 0,
+                "total": len(requested), "saved_candles": 0,
+                "symbols": requested, "interval": interval,
+                "from": start.date().isoformat(), "to": end.date().isoformat(),
+                "updated_at": datetime.now().isoformat(timespec="seconds"),
+            }
+        thread = threading.Thread(
+            target=self._run_history_download,
+            args=(requested, start, end, interval, token), daemon=True,
+            name="upstox-history-download",
+        )
+        thread.start()
+        return {"ok": True, "message": "Historical download started."}
+
+    def _run_history_download(self, symbols: List[str], start: datetime,
+                              end: datetime, interval: str, token: str) -> None:
+        try:
+            from data.historical import UpstoxHistorical
+            from data.instruments import InstrumentMaster
+            instruments = InstrumentMaster()
+            loaded = instruments.load_from_upstox(symbols)
+            if loaded <= 0:
+                raise RuntimeError("Upstox instrument master did not resolve any requested symbols.")
+            loader = UpstoxHistorical(token, instruments)
+            saved = 0
+            missing = []
+            for index, symbol in enumerate(symbols, start=1):
+                frame = loader.load(symbol, start, end, interval)
+                if frame.empty:
+                    missing.append(symbol)
+                else:
+                    saved += self._history_store.save_frame(symbol, interval, frame, "upstox")
+                self._history_progress.update({
+                    "stage": f"Downloaded {symbol}",
+                    "processed": index, "total": len(symbols),
+                    "saved_candles": saved, "missing_symbols": missing,
+                    "updated_at": datetime.now().isoformat(timespec="seconds"),
+                })
+            self._history_progress.update({
+                "running": False, "stage": "Completed",
+                "saved_candles": saved, "missing_symbols": missing,
+                "finished_at": datetime.now().isoformat(timespec="seconds"),
+            })
+            if saved == 0:
+                self._history_error = "Upstox returned no candles for the requested symbols/date range. Check instrument names, interval, date range and Upstox access."
+        except Exception as exc:
+            logger.exception("Historical data download failed")
+            self._history_error = str(exc)
+            self._history_progress.update({
+                "running": False, "stage": "Failed", "error": str(exc),
+                "updated_at": datetime.now().isoformat(timespec="seconds"),
+            })
+        finally:
+            self._history_running = False
+
+    def history_status(self) -> Dict[str, Any]:
+        return {
+            "running": self._history_running,
+            "error": self._history_error,
+            "progress": self._history_progress,
+            "cache": self._history_store.summary(),
+        }
+
+    # ==================================================================
     # Backtest
     # ==================================================================
     def start_backtest(self, style: Optional[str] = None, days: int = 60,
-                       walkforward: bool = False, folds: int = 4) -> Dict[str, Any]:
+                       walkforward: bool = False, folds: int = 4,
+                       data_source: str = "synthetic",
+                       data_interval: Optional[str] = None,
+                       data_start: Optional[str] = None,
+                       data_end: Optional[str] = None) -> Dict[str, Any]:
         if self._bt_running:
             return {"ok": False, "error": "A backtest is already running."}
+        if data_source not in ("synthetic", "saved"):
+            return {"ok": False, "error": "data_source must be synthetic or saved."}
+        if data_interval and data_interval not in {"minute", "3minute", "5minute", "10minute", "15minute", "30minute", "60minute", "day"}:
+            return {"ok": False, "error": "Unsupported saved-data candle interval."}
+        if data_source == "saved" and self._history_store.summary()["total_candles"] == 0:
+            return {"ok": False, "error": "No saved historical candles found. Download Upstox history first."}
+        if data_start and data_end:
+            try:
+                if datetime.fromisoformat(data_start) >= datetime.fromisoformat(data_end):
+                    return {"ok": False, "error": "Backtest start date must be before end date."}
+            except ValueError:
+                return {"ok": False, "error": "Invalid backtest date range."}
         if style:
             self.overrides["style"] = style
+        self._bt_cancel.clear()
         self._bt_running = True
         self._bt_result = None
         self._bt_error = None
+        self._bt_stage_started_monotonic = time.monotonic()
+        self._bt_progress = {"percent": 1, "stage": "Starting", "activity": [], "updated_at": datetime.now().isoformat(timespec="seconds"), "processed": 0, "total": 0, "estimated_remaining_seconds": None, "stage_elapsed_seconds": 0}
+        self._bt_note(1, "Starting backtest", f"Preparing {days} day(s) using {data_source} market data.")
         self._bt_thread = threading.Thread(
-            target=self._run_backtest, args=(days, walkforward, folds), daemon=True
+            target=self._run_backtest, args=(days, walkforward, folds, data_source, data_interval, data_start, data_end), daemon=True
         )
         self._bt_thread.start()
         return {"ok": True}
 
-    def _run_backtest(self, days: int, walkforward: bool, folds: int) -> None:
+    def _bt_note(self, percent: int, stage: str, message: str,
+                 processed: int = 0, total: int = 0) -> None:
+        now = datetime.now().isoformat(timespec="seconds")
+        if stage != self._bt_progress.get("stage"):
+            self._bt_stage_started_monotonic = time.monotonic()
+        stage_elapsed = max(0.0, time.monotonic() - self._bt_stage_started_monotonic)
+        eta_seconds = None
+        # Estimate only once enough simulation events have been processed to
+        # smooth out noisy early measurements. ETA is for the current phase.
+        if total > 0 and processed >= max(10, int(total * 0.02)) and processed < total:
+            eta_seconds = int(stage_elapsed * (total - processed) / max(1, processed))
+        activity = self._bt_progress.setdefault("activity", [])
+        activity.append({"time": now, "stage": stage, "message": message})
+        self._bt_progress.update({"percent": max(0, min(100, int(percent))),
+                                  "stage": stage, "detail": message, "updated_at": now,
+                                  "processed": int(processed), "total": int(total),
+                                  "stage_elapsed_seconds": int(stage_elapsed),
+                                  "estimated_remaining_seconds": eta_seconds,
+                                  "activity": activity[-40:]})
+
+    def _run_backtest(self, days: int, walkforward: bool, folds: int,
+                      data_source: str = "synthetic",
+                      data_interval: Optional[str] = None,
+                      data_start: Optional[str] = None,
+                      data_end: Optional[str] = None) -> None:
         try:
             from backtest.backtester import Backtester
             from data.synthetic import (generate_drivers, generate_drivers_daily,
                                         generate_universe, generate_universe_daily)
             from intelligence.events.synthetic import generate_events
 
+            self._bt_note(5, "Loading configuration", "Applying strategy, risk, style and universe settings.")
             cfg = self.load_app_config("backtest")
             symbols = cfg.universe + cfg.index_symbols
-            if cfg.style == "swing":
+            self._bt_note(10, "Preparing market data", f"Loading {data_source} candles for {len(symbols)} symbols: {', '.join(symbols[:8])}{'…' if len(symbols) > 8 else ''}.")
+            if data_source == "saved":
+                end = datetime.fromisoformat(data_end) + timedelta(days=1) if data_end else datetime.now()
+                if data_start:
+                    start = datetime.fromisoformat(data_start)
+                else:
+                    calendar_days = int(days * 1.7) + 15 if cfg.style == "swing" else int(days * 1.7) + 5
+                    start = end - timedelta(days=calendar_days)
+                interval = data_interval or cfg.bar_interval
+                # Keep strategy timeframe metadata aligned with the actual cached candles.
+                cfg.bar_interval = interval
+                cached = self._history_store.load_universe(symbols, interval, start, end)
+                missing = [s for s in symbols if s not in cached]
+                if not cached:
+                    raise RuntimeError(f"No saved {interval} candles found for the selected symbols/date range. Download that interval and range first.")
+                data = cached
+                if not any(symbol in data for symbol in cfg.universe):
+                    raise RuntimeError(f"No saved candles found for any tradable universe symbol in the selected {interval} date range. Download the configured stocks as well as the indices.")
+                drivers = {}
+                events = []
+                self._bt_note(25, "Loading saved data", f"Loaded {sum(len(x) for x in data.values()):,} cached {interval} candles across {len(data)} symbols. Missing: {', '.join(missing) if missing else 'none'}.")
+            elif cfg.style == "swing":
                 n = max(days, 200)
                 start = datetime.now() - timedelta(days=int(n * 1.6) + 40)
                 data = generate_universe_daily(symbols, start, days=n)
@@ -159,28 +384,53 @@ class BotService:
                 drivers = generate_drivers(start, days=days)
                 events = generate_events(cfg.universe, start, days=days)
 
+            total_bars = sum(len(frame) for frame in data.values())
+            self._bt_note(28, "Preparing simulation", f"Prepared {len(data)} symbol frames, {total_bars:,} candles, {len(drivers)} driver series and {len(events)} events ({data_source}).")
             index_data = {s: data.pop(s) for s in list(cfg.index_symbols) if s in data}
             bt = Backtester(cfg)
-            metrics, strat = bt.run(data, index_data, driver_data=drivers, events=events)
+            self._bt_note(30, "Building strategy engine", f"Initialising {cfg.style} strategies, scoring, risk, execution and charges.")
+            def report_progress(percent, stage, message, processed=0, total=0):
+                self._bt_note(percent, stage, message, processed, total)
+            metrics, strat = bt.run(data, index_data, driver_data=drivers, events=events,
+                                    progress_callback=report_progress, cancel_check=self._bt_cancel.is_set)
+            self._bt_note(97, "Calculating performance", f"Finalising metrics from {len(bt.last_trades)} completed trades.")
             self._bt_result = {
                 "style": cfg.style,
+                "data_source": data_source,
+                "candles": sum(len(frame) for frame in data.values()) + sum(len(frame) for frame in index_data.values()),
                 "metrics": metrics.as_dict(),
                 "equity_curve": metrics.equity_curve,
                 "by_strategy": {k: v.as_dict() for k, v in strat.items()},
                 "trades": [_trade_json(t) for t in bt.last_trades],
                 "finished_at": datetime.now().isoformat(timespec="seconds"),
             }
+        except InterruptedError:
+            self._bt_result = None
+            self._bt_error = None
+            self._bt_note(self._bt_progress.get("percent", 0), "Cancelled", "Backtest cancelled by user.")
         except Exception as exc:  # noqa: BLE001
             logger.exception("Backtest failed")
             self._bt_error = str(exc)
         finally:
+            if self._bt_error:
+                self._bt_note(self._bt_progress.get("percent", 0), "Failed", self._bt_error)
+            elif self._bt_result:
+                self._bt_note(100, "Completed", f"Backtest completed with {self._bt_result['metrics'].get('trades', 0)} trades.")
             self._bt_running = False
+
+    def cancel_backtest(self) -> Dict[str, Any]:
+        if not self._bt_running:
+            return {"ok": False, "error": "No backtest is currently running."}
+        self._bt_cancel.set()
+        self._bt_note(self._bt_progress.get("percent", 0), "Cancelling", "Cancellation requested; waiting for current operation to stop.")
+        return {"ok": True, "message": "Cancellation requested."}
 
     def backtest_status(self) -> Dict[str, Any]:
         return {
             "running": self._bt_running,
             "error": self._bt_error,
             "result": self._bt_result,
+            "progress": self._bt_progress,
         }
 
     # ==================================================================
@@ -285,21 +535,30 @@ class BotService:
         """Start a session.
 
         ``data_feed``: "sim" (synthetic replay) or "live" (real Upstox market feed).
-        ``mode``: "paper" (PaperBroker, no real orders) or "live" (UpstoxBroker).
-        Combinations:
-          paper + sim   -> offline demo
-          paper + live  -> real market data, simulated fills (safe live testing)
-          live  + live  -> real data + real orders (guarded)
-          live  + sim   -> rejected (nonsensical)
+        ``mode`` is restricted to "paper" (PaperBroker, no real orders).
+        Both simulated replay and the Upstox live market feed are supported.
         """
+        if mode != "paper":
+            if data_feed != "live":
+                return {"ok": False, "error": "Live orders require the Upstox live data feed."}
+            return {"ok": False, "error": "This deployment is restricted to paper trading. Real Upstox orders are disabled."}
         with self._lock:
-            if self._session_meta.get("active"):
-                return {"ok": False, "error": "A session is already running."}
+            if self._session_meta.get("active") or self._session_starting:
+                return {"ok": False, "error": "A session is already running or starting."}
+            self._session_starting = True
             if style:
                 self.overrides["style"] = style
             if data_feed == "live":
-                return self._start_live_data(mode)
+                try:
+                    result = self._start_live_data(mode)
+                except Exception:
+                    self._session_starting = False
+                    raise
+                if not result.get("ok"):
+                    self._session_starting = False
+                return result
             if mode == "live":
+                self._session_starting = False
                 return {"ok": False, "error": "Live orders require the Upstox live data feed."}
             self._stop_flag = False
             self._progress = 0.0
@@ -352,6 +611,7 @@ class BotService:
             self._session_meta["error"] = str(exc)
         finally:
             self._session_meta["active"] = False
+            self._session_starting = False
 
     def _start_live_data(self, mode: str) -> Dict[str, Any]:
         """Start Upstox live market data with paper or guarded live execution."""
@@ -382,8 +642,13 @@ class BotService:
         except Exception as exc:  # noqa: BLE001
             logger.exception("Live-data session failed")
             self._session_meta = {"active": False, "error": str(exc)}
+            # A failed paper startup must be retried by the daily scheduler.
+            if mode == "paper":
+                self._scheduler_state["last_started_date"] = None
+                self._scheduler_state["last_error"] = str(exc)
         finally:
             self._session_meta["active"] = False
+            self._session_starting = False
 
     def upstox_connection_status(self) -> Dict[str, Any]:
         """Return authenticated Upstox connection state without exposing credentials."""
@@ -432,6 +697,9 @@ class BotService:
     def status(self) -> Dict[str, Any]:
         base = {
             "session": self._session_meta,
+            "scheduler": {**self._scheduler_state,
+                          "running": bool(self._scheduler_thread and self._scheduler_thread.is_alive()),
+                          "timezone": "Asia/Kolkata"},
             "progress": round(self._progress, 3),
             "backtest": {"running": self._bt_running, "has_result": self._bt_result is not None},
         }

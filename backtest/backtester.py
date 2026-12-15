@@ -58,6 +58,8 @@ class Backtester:
         warmup_bars: int = 60,
         driver_data: Optional[Dict[str, pd.DataFrame]] = None,
         events: Optional[List] = None,
+        progress_callback=None,
+        cancel_check=None,
     ) -> Tuple[PerfMetrics, Dict[str, PerfMetrics]]:
         index_data = index_data or {}
         broker = PaperBroker(self.cfg.capital, slippage_pct=self.cfg.risk.max_slippage_pct / 3)
@@ -68,14 +70,33 @@ class Backtester:
         timeline = self._build_timeline(data)
         logger.info("Backtest timeline: %d bar-events across %d symbols.",
                     len(timeline), len(data))
+        total_events = len(timeline)
+        if progress_callback:
+            progress_callback(32, "Simulating strategy", f"Built timeline: {total_events:,} bar-events across {len(data)} symbols.", 0, total_events)
 
         prev_closes = self._daily_prev_close(data)
+        # Precompute each symbol's final bar per session. The old implementation
+        # filtered the entire symbol frame on every event to detect square-off,
+        # turning this check into a major O(events × bars) cost.
+        last_bar_timestamps = {
+            symbol: set(frame.groupby(frame.index.normalize()).tail(1).index)
+            for symbol, frame in data.items()
+        }
+        # Timeline is chronological, so each symbol's cursor advances monotonically.
+        # iloc prefix slices avoid repeated timestamp label lookups in the hot loop.
+        bar_cursors = {symbol: -1 for symbol in data}
 
-        for ts, symbol in timeline:
+        for event_no, (ts, symbol) in enumerate(timeline, start=1):
+            if cancel_check and cancel_check():
+                raise InterruptedError("Backtest cancelled")
+            if progress_callback and (event_no == 1 or event_no % max(1, total_events // 100) == 0 or event_no == total_events):
+                pct = 32 + int(62 * event_no / max(1, total_events))
+                progress_callback(pct, "Simulating strategy", f"Processing {symbol} · {ts}", event_no, total_events)
+            df = data[symbol]
+            bar_cursors[symbol] += 1
             if not self._in_session(ts):
                 continue
-            df = data[symbol]
-            window = df.loc[:ts]
+            window = df.iloc[:bar_cursors[symbol] + 1]
             if len(window) < warmup_bars:
                 continue
 
@@ -84,7 +105,7 @@ class Backtester:
             pipeline.on_bar(symbol, ctx, broker.available_margin(), api_healthy=True)
 
             # End-of-day square-off applies to intraday only; swing carries over.
-            if self.cfg.intraday and self._is_last_bar_of_day(df, ts):
+            if self.cfg.intraday and ts in last_bar_timestamps[symbol]:
                 prices = {s: float(data[s].loc[:ts]["close"].iloc[-1])
                           for s in data if ts in data[s].index}
                 pipeline.force_flatten_all(prices, ts, ExitReason.SQUARE_OFF)
@@ -187,8 +208,11 @@ class Backtester:
         return out
 
     def _make_context(self, symbol, ts, window, index_data, prev_closes) -> StrategyContext:
-        idx_frames = {name: idf.loc[:ts] for name, idf in index_data.items()
-                      if not idf.loc[:ts].empty}
+        idx_frames = {}
+        for name, idf in index_data.items():
+            end_pos = int(idf.index.searchsorted(ts, side="right"))
+            if end_pos:
+                idx_frames[name] = idf.iloc[:end_pos]
         prev_close = prev_closes.get(symbol, {}).get(ts.date())
         meta = {}
         return StrategyContext(

@@ -15,7 +15,7 @@
     <div class="tabs">
       <div class="tab active" data-view="setup">Setup</div>
       <div class="tab" data-view="backtest">Backtest</div>
-      <div class="tab" data-view="live">Paper / Live</div>
+      <div class="tab" data-view="live">Paper Trading</div>
     </div>
   </header>
 
@@ -79,16 +79,70 @@
     <!-- ================= BACKTEST ================= -->
     <section class="view" id="view-backtest">
       <div class="card">
-        <h3>Run backtest (synthetic data + events + drivers)</h3>
+        <h3>Download & store Upstox historical candles</h3>
+        <p class="muted">Download real OHLCV candles from Upstox and keep them in a persistent local cache. Re-downloads update overlapping candles instead of creating duplicates; saved data can be reused for repeat backtests without another market-data download.</p>
+        <div class="row">
+          <div><label>From</label><input type="date" id="histStart" /></div>
+          <div><label>To</label><input type="date" id="histEnd" /></div>
+          <div><label>Candle interval</label>
+            <select id="histInterval">
+              <option value="minute">1 minute</option><option value="3minute">3 minutes</option>
+              <option value="5minute">5 minutes</option><option value="10minute">10 minutes</option>
+              <option value="15minute">15 minutes</option><option value="30minute">30 minutes</option>
+              <option value="60minute">1 hour</option><option value="day">Daily</option>
+            </select></div>
+        </div>
+        <label>Symbols (comma-separated; blank = current configured universe + indices)</label>
+        <input id="histSymbols" placeholder="RELIANCE, HDFCBANK, ICICIBANK, NIFTY 50..." />
+        <div class="row" style="margin-top:12px">
+          <button id="btnHistoryDownload">Download & save history</button>
+          <button class="secondary" id="btnHistoryRefresh">Refresh saved data</button>
+          <span id="histMsg" class="muted"></span>
+        </div>
+        <p id="histProgress" class="muted" style="margin:10px 0 0">Checking saved historical data…</p>
+        <div class="scroll" style="margin-top:10px"><table id="histTable"></table></div>
+      </div>
+      <div class="card" style="margin-top:16px">
+        <h3>Run backtest</h3>
         <div class="row">
           <div><label>Style</label>
             <select id="btStyle"><option value="">(use setup)</option>
               <option value="intraday">intraday</option><option value="swing">swing</option></select></div>
           <div><label>Days</label><input type="number" id="btDays" value="60" style="width:100px" /></div>
+          <div><label>Saved data from</label><input type="date" id="btStart" /></div>
+          <div><label>Saved data to</label><input type="date" id="btEnd" /></div>
+          <div><label>Market data</label>
+            <select id="btDataSource"><option value="synthetic">Synthetic demo data</option><option value="saved">Saved Upstox historical data</option></select></div>
+          <div><label>Saved candle interval</label>
+            <select id="btDataInterval">
+              <option value="minute">1 minute</option><option value="3minute">3 minutes</option>
+              <option value="5minute">5 minutes</option><option value="10minute">10 minutes</option>
+              <option value="15minute">15 minutes</option><option value="30minute">30 minutes</option>
+              <option value="60minute">1 hour</option><option value="day">Daily</option>
+            </select></div>
           <label style="margin-top:22px"><input type="checkbox" id="btWf" style="width:auto" /> walk-forward</label>
           <button id="btnBacktest" style="margin-top:16px">Run backtest</button>
+          <button id="btnCancelBacktest" class="danger" style="margin-top:16px; display:none">Kill backtest</button>
           <span class="muted" id="btMsg" style="margin-top:16px"></span>
         </div>
+        <p class="muted">Saved-data runs use real Upstox candles from the selected interval and date range. Missing symbols are reported in progress; index candles are used when saved. Historical event/driver coverage depends on what is available in the configured event sources and cache.</p>
+      </div>
+
+      <div class="card" id="btProgressCard" style="display:none; margin-top:16px">
+        <div class="row" style="justify-content:space-between">
+          <h3 style="margin:0">Backtest progress</h3>
+          <strong id="btPercent">0%</strong>
+        </div>
+        <div class="progress" style="margin-top:12px"><div id="btProgressBar"></div></div>
+        <p id="btStage" style="margin:12px 0 4px">Waiting to start…</p>
+        <p class="muted" id="btProgressDetail" style="margin:0"></p>
+        <p id="btEta" style="margin:8px 0 0; font-weight:600">Estimated time remaining: calculating…</p>
+        <div class="row muted" style="margin-top:8px; font-size:12px">
+          <span id="btCounts">Processed 0 / 0</span>
+          <span id="btUpdated">Not updated yet</span>
+        </div>
+        <h3 style="margin-top:16px">Background activity</h3>
+        <div class="scroll"><table id="btActivity"><tr><td class="muted">Waiting for activity…</td></tr></table></div>
       </div>
 
       <div id="btResults" style="display:none; margin-top:16px">
@@ -107,6 +161,11 @@
     <section class="view" id="view-live">
       <div class="card">
         <h3>Session control</h3>
+        <div class="card" style="margin-bottom:12px; padding:12px; background:var(--panel, #111827)">
+          <strong>Automatic daily paper trading</strong>
+          <div id="schedulerStatus" class="muted" style="margin-top:6px">Checking scheduler…</div>
+          <p class="muted" style="margin:6px 0 0">Starts on NSE trading days at 09:10 IST using the Upstox live market feed and simulated paper fills. Entry scanning begins with market data after the open. Failed starts are retried while the start window remains open.</p>
+        </div>
         <div class="row">
           <div><label>Data feed</label>
             <select id="sesData">
@@ -115,8 +174,7 @@
             </select></div>
           <div><label>Execution</label>
             <select id="sesMode">
-              <option value="paper">Paper (no real orders)</option>
-              <option value="live">Live (real orders)</option>
+              <option value="paper">Paper only (no real orders)</option>
             </select></div>
           <div><label>Style</label>
             <select id="sesStyle"><option value="">(use setup)</option>

@@ -45,6 +45,9 @@ async function loadConfig() {
 }
 
 function applyStyleToggle() {
+  const savedInterval = selectedStyle === "swing" ? "day" : "minute";
+  if ($("btDataInterval")) $("btDataInterval").value = savedInterval;
+  if ($("histInterval")) $("histInterval").value = savedInterval;
   document.querySelectorAll("#styleToggle button").forEach((b) =>
     b.classList.toggle("on", b.dataset.style === selectedStyle));
   $("styleHint").textContent = selectedStyle === "swing"
@@ -58,6 +61,12 @@ function applyStyleToggle() {
 document.querySelectorAll("#styleToggle button").forEach((b) => {
   b.onclick = () => { selectedStyle = b.dataset.style; applyStyleToggle(); };
 });
+$("btStyle").onchange = () => {
+  const style = $("btStyle").value || selectedStyle;
+  const interval = style === "swing" ? "day" : "minute";
+  $("btDataInterval").value = interval;
+  $("histInterval").value = interval;
+};
 
 function renderStrategies(list) {
   $("stratList").innerHTML = list.map((s) => `
@@ -137,22 +146,153 @@ $("btnAuthUrl").onclick = async () => {
   }
 };
 
+// ---------- persistent Upstox historical data ----------
+function localIsoDate(d) {
+  const x = new Date(d.getTime() - d.getTimezoneOffset() * 60000);
+  return x.toISOString().slice(0, 10);
+}
+function initHistoryDates() {
+  const today = new Date();
+  const start = new Date(today); start.setDate(start.getDate() - 30);
+  $("histStart").value = localIsoDate(start);
+  $("histEnd").value = localIsoDate(today);
+  $("btStart").value = localIsoDate(start);
+  $("btEnd").value = localIsoDate(today);
+}
+function renderHistoryStatus(s) {
+  const p = s.progress || {};
+  const cache = s.cache || {};
+  $("histProgress").textContent = p.running
+    ? `Downloading ${p.processed || 0}/${p.total || 0}: ${p.stage || "Starting"} · ${fmt(p.saved_candles || 0)} candles saved`
+    : `${fmt(cache.total_candles || 0)} candles stored · ${(cache.datasets || []).length} symbol/interval datasets · ${cache.storage || "local storage"}`;
+  if (s.error) $("histMsg").textContent = s.error;
+  const table = $("histTable");
+  table.replaceChildren();
+  const head = document.createElement("tr");
+  ["Symbol", "Interval", "Candles", "From", "To"].forEach((v) => {
+    const th = document.createElement("th"); th.textContent = v; head.appendChild(th);
+  });
+  table.appendChild(head);
+  (cache.datasets || []).forEach((d) => {
+    const tr = document.createElement("tr");
+    [d.symbol, d.interval, fmt(d.candles), d.from || "—", d.to || "—"].forEach((v) => {
+      const td = document.createElement("td"); td.textContent = v; tr.appendChild(td);
+    });
+    table.appendChild(tr);
+  });
+  if (!(cache.datasets || []).length) {
+    const tr = document.createElement("tr"), td = document.createElement("td");
+    td.colSpan = 5; td.textContent = "No saved historical candles yet."; tr.appendChild(td); table.appendChild(tr);
+  }
+}
+async function refreshHistoryStatus() {
+  try {
+    const s = await api("/api/history/status");
+    renderHistoryStatus(s);
+    $("btnHistoryDownload").disabled = !!s.running;
+    if (s.running) setTimeout(refreshHistoryStatus, 2500);
+  } catch (e) { $("histMsg").textContent = "Historical-data cache status will be available after the safe restart."; }
+}
+$("btnHistoryRefresh").onclick = refreshHistoryStatus;
+$("btnHistoryDownload").onclick = async () => {
+  const symbols = $("histSymbols").value.split(",").map((v) => v.trim()).filter(Boolean);
+  const body = {
+    start_date: $("histStart").value, end_date: $("histEnd").value,
+    interval: $("histInterval").value, symbols: symbols.length ? symbols : null,
+  };
+  $("histMsg").textContent = "Starting Upstox historical download…";
+  $("btStart").value = body.start_date;
+  $("btEnd").value = body.end_date;
+  $("btDataInterval").value = body.interval;
+  $("btnHistoryDownload").disabled = true;
+  try {
+    const r = await api("/api/history/download", "POST", body);
+    if (!r.ok) {
+      $("histMsg").textContent = r.error || "Could not start download.";
+      $("btnHistoryDownload").disabled = false;
+      return;
+    }
+    $("histMsg").textContent = "Download started. You can continue using the dashboard.";
+    refreshHistoryStatus();
+  } catch (e) {
+    $("histMsg").textContent = "Historical download request failed.";
+    $("btnHistoryDownload").disabled = false;
+  }
+};
+
 // ---------- backtest ----------
 $("btnBacktest").onclick = async () => {
   const r = await api("/api/backtest", "POST", {
     style: $("btStyle").value || null, days: Number($("btDays").value), walkforward: $("btWf").checked,
+    data_source: $("btDataSource").value, data_interval: $("btDataInterval").value,
+    data_start: $("btStart").value || null, data_end: $("btEnd").value || null,
   });
   if (!r.ok) return toast(r.error || "Could not start.");
+  $("btResults").style.display = "none";
+  $("btProgressCard").style.display = "block";
   $("btMsg").textContent = "Running…"; $("btnBacktest").disabled = true;
+  $("btnCancelBacktest").style.display = "inline-block"; $("btnCancelBacktest").disabled = false;
   pollBacktest();
 };
-async function pollBacktest() {
-  const s = await api("/api/backtest/status");
-  if (s.running) { setTimeout(pollBacktest, 800); return; }
-  $("btnBacktest").disabled = false;
-  if (s.error) { $("btMsg").textContent = "Error: " + s.error; return; }
-  if (s.result) { $("btMsg").textContent = "Done " + s.result.finished_at; renderBacktest(s.result); }
+function renderBacktestProgress(p = {}) {
+  $("btProgressCard").style.display = "block";
+  const pct = Math.max(0, Math.min(100, Number(p.percent || 0)));
+  $("btPercent").textContent = pct + "%";
+  $("btProgressBar").style.width = pct + "%";
+  $("btStage").textContent = p.stage || "Starting";
+  $("btProgressDetail").textContent = p.detail || "";
+  const eta = p.estimated_remaining_seconds == null ? NaN : Number(p.estimated_remaining_seconds);
+  if (p.stage === "Completed") {
+    $("btEta").textContent = "Backtest completed";
+  } else if (p.stage === "Cancelled" || p.stage === "Failed") {
+    $("btEta").textContent = "No completion estimate";
+  } else if (Number.isFinite(eta) && eta >= 0 && p.total > 0) {
+    const mins = Math.floor(eta / 60), secs = eta % 60;
+    $("btEta").textContent = `Estimated time remaining: ${mins > 0 ? mins + "m " : ""}${secs}s (simulation phase)`;
+  } else {
+    $("btEta").textContent = p.stage === "Simulating strategy" ? "Estimated time remaining: calibrating…" : "Estimated time remaining: calculating workload…";
+  }
+  $("btCounts").textContent = p.total ? `Processed ${fmt(p.processed)} / ${fmt(p.total)} bar-events` : "Preparing workload…";
+  $("btUpdated").textContent = p.updated_at ? "Updated " + p.updated_at.replace("T", " ") : "Waiting for update";
+  const activity = $("btActivity");
+  activity.replaceChildren();
+  (p.activity || []).slice().reverse().forEach((item) => {
+    const tr = document.createElement("tr");
+    const time = document.createElement("td");
+    const stage = document.createElement("td");
+    const message = document.createElement("td");
+    time.textContent = (item.time || "").replace("T", " ");
+    stage.textContent = item.stage || "";
+    message.textContent = item.message || "";
+    tr.append(time, stage, message);
+    activity.appendChild(tr);
+  });
+  if (!activity.children.length) {
+    const tr = document.createElement("tr"), td = document.createElement("td");
+    td.className = "muted"; td.textContent = "Waiting for activity…"; tr.appendChild(td); activity.appendChild(tr);
+  }
 }
+async function pollBacktest() {
+  try {
+    const s = await api("/api/backtest/status");
+    renderBacktestProgress(s.progress);
+    if (s.running) { setTimeout(pollBacktest, 800); return; }
+    $("btnBacktest").disabled = false;
+    $("btnCancelBacktest").style.display = "none";
+    if (s.error) { $("btMsg").textContent = "Error: " + s.error; return; }
+    if (s.result) { $("btMsg").textContent = "Done " + s.result.finished_at; renderBacktest(s.result); }
+  } catch (e) {
+    $("btMsg").textContent = "Unable to refresh backtest status; retrying…";
+    setTimeout(pollBacktest, 2000);
+  }
+}
+$("btnCancelBacktest").onclick = async () => {
+  if (!confirm("Stop the current backtest? Partial results will be discarded.")) return;
+  $("btnCancelBacktest").disabled = true;
+  $("btMsg").textContent = "Cancelling backtest…";
+  try { const r = await api("/api/backtest/cancel", "POST", {}); if (!r.ok) { toast(r.error || "Could not cancel backtest."); $("btnCancelBacktest").disabled = false; return; } pollBacktest(); }
+  catch (e) { toast("Cancellation request failed."); $("btnCancelBacktest").disabled = false; }
+};
 function renderBacktest(res) {
   $("btResults").style.display = "block";
   const m = res.metrics;
@@ -209,8 +349,7 @@ $("btnUpstoxTest").onclick = async () => {
 
 $("btnStart").onclick = async () => {
   const feed = $("sesData").value, mode = $("sesMode").value;
-  if (mode === "live" && !confirm("Start LIVE trading? Real orders may be placed on your Upstox account.")) return;
-  if (feed === "live" && mode === "paper" && !confirm("Connect to the LIVE Upstox market feed? (No real orders — simulated fills.)")) return;
+  if (feed === "live" && mode === "paper" && !confirm("Connect to the LIVE Upstox market feed? No real orders will be placed; fills are simulated.")) return;
   const r = await api("/api/session/start", "POST", {
     mode, data_feed: feed, style: $("sesStyle").value || null,
     days: Number($("sesDays").value), speed: Number($("sesSpeed").value),
@@ -235,6 +374,15 @@ async function pollStatus() {
     const s = await api("/api/status");
     const active = s.session && s.session.active;
     $("sessionBadge").innerHTML = `<span class="dot ${active ? "on" : "off"}"></span> ${active ? (s.session.mode + " · " + (s.session.style || "")) : "idle"}`;
+    const scheduler = s.scheduler || {};
+    const schedulerParts = [
+      scheduler.enabled ? `Enabled · ${scheduler.start_time || "09:10"} IST` : "Disabled",
+      `Mode: ${scheduler.mode || "paper"}`,
+      `Scheduler: ${scheduler.running ? "running" : "not running"}`,
+      scheduler.last_started_date ? `Last started: ${scheduler.last_started_date}` : "Not started today",
+    ];
+    if (scheduler.last_error) schedulerParts.push(`Waiting/retry: ${scheduler.last_error}`);
+    $("schedulerStatus").textContent = schedulerParts.join(" · ");
     $("btnStop").disabled = !active;
     $("btnStart").disabled = !!active;
     $("sesProgress").style.width = Math.round((s.progress || 0) * 100) + "%";
@@ -292,6 +440,15 @@ function renderDecisions(dec) {
 }
 
 loadConfig();
+initHistoryDates();
+refreshHistoryStatus();
 refreshUpstoxConnection();
 updateModeHint();
+api("/api/backtest/status").then((s) => {
+  if (s.running || s.result || s.error) {
+    $("btnBacktest").disabled = !!s.running;
+    $("btnCancelBacktest").style.display = s.running ? "inline-block" : "none";
+    pollBacktest();
+  }
+}).catch(() => {});
 pollStatus();

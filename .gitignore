@@ -5,6 +5,7 @@ logs/*.csv
 logs/*.jsonl
 logs/*.log
 data/csv/
+data/cache/
 data/events/event_history.jsonl
 data/events/event_features.jsonl
 .venv/

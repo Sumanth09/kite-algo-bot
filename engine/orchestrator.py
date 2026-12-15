@@ -192,8 +192,16 @@ class LiveOrchestrator:
         index_history = load_universe(hist, self.cfg.index_symbols, start, now, interval)
         driver_history = load_universe(hist, resolved_drivers, start, now, interval)
 
+        # Keep every real Upstox candle fetched for indicator warm-up so it can
+        # also be reused by later historical backtests without another API call.
+        from data.history_store import HistoricalDataStore
+        history_store = HistoricalDataStore()
+        for frame_group in (history, index_history, driver_history):
+            for symbol, frame in frame_group.items():
+                history_store.save_frame(symbol, interval, frame, "upstox")
+
         self.prepare(history=history, index_history=index_history,
-                     driver_history=driver_history, events=None)
+                     driver_history=driver_history, events=None) 
         summary = {
             "instruments": len(self.instruments.symbols()),
             "universe": len(history), "indices": len(index_history),
