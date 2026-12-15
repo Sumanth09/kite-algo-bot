@@ -1,105 +1,49 @@
 # Upstox Deployment Guide
 
-## 1. Upstox API app setup
-1. Subscribe to **Upstox API** (₹ monthly) at https://upstox.trade and create an
-   app. Note the **API key** and **API secret**.
-2. Set the app's **redirect URL** to something you control (e.g.
-   `https://127.0.0.1/` for manual copy of the `request_token`).
-3. Put `UPSTOX_API_KEY` and `UPSTOX_API_SECRET` in `.env`.
+## 1. Create the Upstox Developer app
+1. Create an app in the Upstox Developer Console and note its API key and API secret.
+2. Register this exact redirect URI (replace only if the Bot-Hosting domain changes):
+   `https://kfm0p76ce4.apps.bot-hosting.cloud/api/auth/callback`
+3. Add these values to the Bot-Hosting deployment environment:
+   - `UPSTOX_API_KEY`
+   - `UPSTOX_API_SECRET`
+   - `UPSTOX_REDIRECT_URI` (the exact URL above)
+4. Restart the deployment, open the dashboard, and choose **Setup → Connect Upstox**.
+   Complete login on Upstox. The callback exchanges the one-time authorization code
+   and stores the access token on the server. Never paste API secrets or access tokens
+   into chat, source control, or browser-visible fields.
 
-## 2. Daily access-token generation
-Upstox access tokens **expire every morning (~7:30 AM IST)** and must be
-regenerated each trading day:
-```bash
-python main.py auth
-# open the printed login URL, log in, copy request_token from the redirect,
-# paste it back; copy the resulting UPSTOX_ACCESS_TOKEN into .env
-```
-Automate this with a scheduled job that runs before market open, or use a small
-Flask postback handler on the redirect URL to capture `request_token`
-automatically. **Never commit the token.**
+## 2. Access-token lifecycle
+The standard Upstox access token expires at **3:30 AM IST the following day**.
+Reconnect from **Setup → Connect Upstox** after expiry. The app uses OAuth state
+validation and the registered redirect URI must exactly match the app configuration.
 
-## 3. Static IP (recommended for live)
-Upstox is more reliable and some setups require a stable IP. Deploy on a small
-cloud VM (e.g. an India-region instance) with a **static/elastic IP**. Benefits:
-- consistent WebSocket connectivity and lower latency to NSE,
-- machine runs the session unattended,
-- avoids home-network drops mid-session.
+## 3. Safe validation before live trading
+- Keep `ALLOW_LIVE=false`.
+- Use **Test Upstox connection** to validate the profile and sample LTPs.
+- Start **Data feed = Live (Upstox)** with **Execution = Paper** first. This polls
+  Upstox LTP quotes and feeds the existing candle aggregation and strategy engine;
+  paper fills do not send orders.
+- Confirm historical candles, instrument mappings, feed health, signals and paper
+  trades before considering any live-order mode.
 
-Keep the VM's clock synced (`chrony`/`ntp`) — session-timing gates depend on it.
+## 4. Configuration and risk controls
+`config/config.yaml` retains the existing strategies, universe, sizing, risk limits,
+session timings, event intelligence and intermarket settings. Review all settings
+before any live deployment. `mode: live` and `ALLOW_LIVE=true` are both required;
+missing credentials or either guard downgrades the app to paper.
 
-## 4. Environment
-```bash
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt          # includes Upstox API for live
-```
+The Upstox instrument master is downloaded from the official BOD JSON file and maps
+symbols to unique `instrument_key` values. For additional intermarket drivers,
+set `intermarket.upstox_symbol_map` to canonical-name → Upstox instrument-key
+pairs, for example `INDIAVIX: "NSE_INDEX|India VIX"`. Do not use Kite exchange
+tokens or tradingsymbols.
 
-## 5. Configuration for live
-`config/config.yaml`:
-- `mode: live`
-- review `capital`, `universe` (liquid names only), `index_symbols`
-- review the entire `risk:` block — **start conservative** (0.5% risk/trade,
-  low `max_daily_loss_pct`, `max_open_positions: 2–3`)
-- `execution.product`: `MIS` (intraday, auto square-off) is the default;
-  `CNC` for delivery, `NRML` for carry-forward F&O
-- keep `execution.entry_order_type: LIMIT` (bounded slippage) and
-  `use_slm_for_stops: true`
+## 5. Hosting and monitoring
+The dashboard must bind to `0.0.0.0` and the port supplied by the host. On Bot-Hosting,
+use the configured deployment startup command and keep this Upstox deployment
+separate from any other running strategy services.
 
-`.env`:
-- `ALLOW_LIVE=true` (the explicit arming switch)
-- valid `UPSTOX_API_KEY`, `UPSTOX_API_SECRET`, `UPSTOX_ACCESS_TOKEN`
-- optional `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` for alerts
-
-## 5b. Live market data (indices, FX, commodities)
-
-The bot separates the **data feed** from the **execution broker**, so you can run
-**paper trading on the real Upstox live feed** (real ticks, simulated fills) before
-risking any capital — the safest way to validate live behaviour. In the web
-dashboard set *Data feed = Live (Upstox)* and *Execution = Paper*; from the CLI this
-is what `prepare_live()` wires up.
-
-Driver data:
-- **Indices** (`NIFTY 50`, `NIFTY BANK`) resolve automatically from the NSE feed.
-- **Currency / commodity / other** drivers live on other Upstox segments. Map them
-  in `config.yaml → intermarket.upstox_symbol_map` as
-  `CANONICAL: "EXCHANGE:TRADINGSYMBOL"` (CDS = currency, MCX = commodities,
-  NFO = F&O). These are dated futures contracts — **update the contract month**
-  as they roll. Unmapped drivers are skipped gracefully.
-- Use the **Test Upstox connection** button (or check logs) to confirm the feed and
-  LTPs before starting.
-
-## 6. Instrument & holiday data
-- Lot sizes / tick sizes are pulled from Upstox's instrument dump at startup for
-  live; verify index lot sizes each expiry.
-- Update `config/nse_holidays.txt` yearly from the official NSE circular.
-
-## 7. Order throttling & reliability
-The Upstox adapter enforces `max_orders_per_second` and `max_orders_per_day`,
-retries transient API errors with exponential backoff, validates order fields
-pre-submit, and surfaces rejections to the journal. Tune the caps to stay well
-inside Upstox's published rate limits.
-
-## 8. Running live
-```bash
-python main.py live --config config/config.yaml
-```
-The orchestrator seeds indicator history from Upstox, subscribes to the WebSocket,
-runs the session loop with heartbeat kill-switch checks, and squares off at
-`session.square_off_time`. Watch `logs/` and your alert channel.
-
-## 9. Process supervision
-Run under `systemd`, `supervisor`, or `tmux` so a crash restarts cleanly. On
-restart before close, the bot re-seeds history; reconcile any positions with
-Upstox's console. Recommended `systemd` unit sketch:
-```ini
-[Service]
-WorkingDirectory=/opt/upstox-algo-bot
-ExecStart=/opt/upstox-algo-bot/.venv/bin/python main.py live
-Restart=on-failure
-RestartSec=15
-```
-
-## 10. Monitoring
-- Alerts on every open/close, kill switch, and session start/end.
-- Tail `logs/risk_events_*.jsonl` and `logs/rejections_*.jsonl`.
-- Reconcile the bot's positions against the Upstox web/mobile console daily.
+Monitor `logs/`, the dashboard's session health, and Upstox's order/position views.
+Reconcile positions and fills with the broker after each session. Never assume a
+successful API response means an order was filled; the adapter polls the order status.
