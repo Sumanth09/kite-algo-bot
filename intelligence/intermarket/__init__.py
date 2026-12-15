@@ -3,4 +3,4 @@ from intelligence.intermarket.analyzer import (IntermarketAnalyzer,  # noqa: F40
                                                IntermarketResult)
 from intelligence.intermarket.connectors import (FrameIntermarketSource,  # noqa: F401
                                                  IntermarketSource,
-                                                 KiteIntermarketSource)
+                                                 UpstoxIntermarketSource)
