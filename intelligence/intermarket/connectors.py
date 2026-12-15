@@ -59,9 +59,9 @@ class UpstoxIntermarketSource(IntermarketSource):
     mapping (or no data) are skipped — the analyzer degrades gracefully.
     """
 
-    def __init__(self, kite_historical, symbol_map: Dict[str, str],
+    def __init__(self, upstox_historical, symbol_map: Dict[str, str],
                  lookback_days: int = 5, interval: str = "5minute"):
-        self._hist = kite_historical
+        self._hist = upstox_historical
         self._map = symbol_map
         self._lookback_days = lookback_days
         self._interval = interval
