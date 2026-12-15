@@ -62,7 +62,7 @@ class LiveOrchestrator:
         self._driver_source: Optional[FrameIntermarketSource] = None
         self._event_intel = None
         self._last_event_refresh = 0.0
-        # "replay" = offline synthetic ticks; "live" = real Kite websocket feed.
+        # "replay" = offline synthetic ticks; "live" = real Upstox quote feed.
         # Independent of the execution broker, so paper-on-live-data is possible.
         self.data_feed: str = "live" if cfg.mode is Mode.LIVE else "replay"
         self._data_client = None
@@ -73,11 +73,11 @@ class LiveOrchestrator:
 
     # ------------------------------------------------------------------
     def data_client(self):
-        """A Kite-backed client used purely for live DATA (ticks/history/LTP).
+        """An Upstox-backed client used purely for live DATA (ticks/history/LTP).
 
-        Reuses the execution broker when it is already a KiteBroker (live-orders
-        mode); otherwise builds a data-only KiteBroker from the same credentials
-        (paper-on-live-data). Requires a valid Kite session — NOT ALLOW_LIVE,
+        Reuses the execution broker when it is already a UpstoxBroker (live-orders
+        mode); otherwise builds a data-only UpstoxBroker from the same credentials
+        (paper-on-live-data). Requires a valid Upstox session — NOT ALLOW_LIVE,
         since it never places orders.
         """
         from broker.upstox_client import UpstoxBroker
@@ -132,7 +132,7 @@ class LiveOrchestrator:
         # Non-index driver symbols we also want live bars for (e.g. USDINR).
         extra_drivers = [d for d in driver_history if d not in symbols]
         # Live instrument tokens are loaded in prepare_live(); here we only
-        # provide the offline fallback so paper/backtest work without Kite.
+        # provide the offline fallback so paper/backtest work without Upstox.
         if not self.instruments.symbols():
             self.instruments.load_defaults(symbols + extra_drivers)
 
