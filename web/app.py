@@ -78,6 +78,10 @@ def create_app(service: BotService) -> FastAPI:
         return service.start_session(body.mode, body.data_feed, body.style,
                                      body.days, body.speed)
 
+    @app.get("/api/auth/status")
+    def auth_status():
+        return service.upstox_connection_status()
+
     @app.get("/api/upstox/test")
     def upstox_test():
         return service.test_upstox()
