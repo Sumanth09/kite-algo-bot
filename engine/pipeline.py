@@ -70,6 +70,7 @@ class TradingPipeline:
         self.event_store = event_store
         self.intelligence_on = decision_engine is not None
         self._strat_by_name = {s.name: s for s in strategies}
+        self.strategy_diagnostics = {s.name: dict(bars_checked=0, signals_generated=0, signals_allowed=0, signals_blocked=0, risk_rejections=0, entries_filled=0) for s in strategies}
 
     def attach_intelligence(self, bundle) -> None:
         """Wire an IntelligenceBundle into an already-constructed pipeline."""
@@ -113,6 +114,8 @@ class TradingPipeline:
         for strat in self.strategies:
             if not strat.enabled_now(ctx):
                 continue
+            stats = self.strategy_diagnostics[strat.name]
+            stats["bars_checked"] += 1
             try:
                 sig = strat.generate_signal(ctx)
             except Exception as exc:  # noqa: BLE001 - one bad strat must not kill the loop
@@ -120,15 +123,18 @@ class TradingPipeline:
                 continue
             if sig is None:
                 continue
+            stats["signals_generated"] += 1
 
             decision = self._evaluate(strat, sig, ctx)
             self._log_decision(decision)
             if not decision.trade_allowed:
+                stats["signals_blocked"] += 1
                 self.journal.record_skip(
                     symbol, strat.name, "; ".join(decision.rejection_reasons),
                     decision.final_signal_score,
                 )
                 continue
+            stats["signals_allowed"] += 1
             if decision.final_signal_score > best_score:
                 best, best_score = sig, decision.final_signal_score
 
@@ -236,7 +242,9 @@ class TradingPipeline:
             lot_size=lot,
             now=signal.timestamp,
         )
+        stats = self.strategy_diagnostics[signal.strategy]
         if not decision.approved:
+            stats["risk_rejections"] += 1
             self.journal.record_skip(signal.symbol, signal.strategy, decision.reason, signal.score)
             return
 
@@ -248,6 +256,7 @@ class TradingPipeline:
             return
 
         self.positions.add(pos)
+        stats["entries_filled"] += 1
         self.risk.record_fill()
         self.journal.record_order({
             "action": "OPEN", "symbol": pos.symbol, "side": pos.side.value,

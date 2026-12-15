@@ -118,6 +118,7 @@ class Backtester:
         self.last_trades = list(pipeline.trades)
         self.last_metrics = metrics
         self.last_strategy_metrics = strat_metrics
+        self.last_strategy_diagnostics = {k: dict(v) for k, v in pipeline.strategy_diagnostics.items()}
         return metrics, strat_metrics
 
     # ------------------------------------------------------------------

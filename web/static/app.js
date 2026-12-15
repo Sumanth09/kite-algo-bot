@@ -305,9 +305,11 @@ function renderBacktest(res) {
   $("btMetrics").innerHTML = cards.map(([l, v, c]) =>
     `<div class="card metric"><div class="v ${c || ""}">${v}</div><div class="l">${l}</div></div>`).join("");
 
-  const rows = Object.entries(res.by_strategy).map(([n, s]) =>
-    `<tr><td>${n}</td><td>${s.trades}</td><td>${fmt(s.win_rate, 1)}</td><td class="${cls(s.net_pnl)}">${fmt(s.net_pnl, 0)}</td></tr>`).join("");
-  $("btStratTable").innerHTML = `<tr><th>strategy</th><th>trades</th><th>win%</th><th>net</th></tr>${rows}`;
+  $("btComparisonNote").textContent = res.comparison_note || "Strategies with completed trades are shown below.";
+  const entries = Object.entries(res.by_strategy || {}).sort((a, b) => (b[1].net_pnl || 0) - (a[1].net_pnl || 0));
+  const rows = entries.map(([n, s]) =>
+    `<tr><td>${n}</td><td>${s.bars_checked ?? 0}</td><td>${s.signals_generated ?? 0}</td><td>${s.signals_allowed ?? 0}</td><td>${s.signals_blocked ?? 0}</td><td>${s.risk_rejections ?? 0}</td><td>${s.entries_filled ?? 0}</td><td>${s.trades ?? 0}</td><td>${fmt(s.win_rate, 1)}</td><td class="${cls(s.net_pnl)}">${fmt(s.net_pnl, 0)}</td><td>${fmt(s.profit_factor, 2)}</td></tr>`).join("");
+  $("btStratTable").innerHTML = `<tr><th>strategy</th><th>bars checked</th><th>signals</th><th>score passed</th><th>score blocked</th><th>risk rejected</th><th>entries</th><th>trades</th><th>win%</th><th>net</th><th>PF</th></tr>${rows}`;
 
   $("btTrades").innerHTML = tradeTable(res.trades);
   drawEquity(res.equity_curve);

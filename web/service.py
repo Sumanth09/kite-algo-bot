@@ -14,6 +14,7 @@ Design notes:
 from __future__ import annotations
 
 import json
+import copy
 import os
 import threading
 import time
@@ -387,21 +388,42 @@ class BotService:
             total_bars = sum(len(frame) for frame in data.values())
             self._bt_note(28, "Preparing simulation", f"Prepared {len(data)} symbol frames, {total_bars:,} candles, {len(drivers)} driver series and {len(events)} events ({data_source}).")
             index_data = {s: data.pop(s) for s in list(cfg.index_symbols) if s in data}
-            bt = Backtester(cfg)
-            self._bt_note(30, "Building strategy engine", f"Initialising {cfg.style} strategies, scoring, risk, execution and charges.")
-            def report_progress(percent, stage, message, processed=0, total=0):
-                self._bt_note(percent, stage, message, processed, total)
-            metrics, strat = bt.run(data, index_data, driver_data=drivers, events=events,
-                                    progress_callback=report_progress, cancel_check=self._bt_cancel.is_set)
-            self._bt_note(97, "Calculating performance", f"Finalising metrics from {len(bt.last_trades)} completed trades.")
+            from strategies import build_strategies
+            from analytics.reporter import compute_metrics
+            enabled = build_strategies(cfg.strategies, cfg.style)
+            if not enabled:
+                raise RuntimeError(f"No enabled strategies are configured for {cfg.style} mode.")
+            strategy_results, all_diagnostics, all_trades = {}, {}, []
+            total_runs = len(enabled)
+            self._bt_note(30, "Strategy comparison", f"Testing {total_runs} enabled {cfg.style} strategies independently on identical {data_source} candles. Each gets its own paper account and risk limits.")
+            for run_no, strategy in enumerate(enabled, start=1):
+                if self._bt_cancel.is_set():
+                    raise InterruptedError("Backtest cancelled")
+                isolated_cfg = copy.deepcopy(cfg)
+                for key in isolated_cfg.strategies:
+                    isolated_cfg.strategies[key]["enabled"] = (key == strategy.name)
+                bt = Backtester(isolated_cfg)
+                self._bt_note(30 + int(64 * (run_no - 1) / total_runs), "Testing strategy", f"Strategy {run_no}/{total_runs}: {strategy.name}")
+                def report_progress(percent, stage, message, processed=0, total=0, _n=run_no):
+                    overall = 30 + int(64 * ((_n - 1) + percent / 100.0) / total_runs)
+                    self._bt_note(overall, f"{strategy.name}: {stage}", message, processed, total)
+                metrics_i, _ = bt.run(data, index_data, driver_data=drivers, events=events,
+                                      progress_callback=report_progress, cancel_check=self._bt_cancel.is_set)
+                diag = bt.last_strategy_diagnostics.get(strategy.name, {})
+                strategy_results[strategy.name] = {**metrics_i.as_dict(), **diag}
+                all_diagnostics[strategy.name] = diag
+                all_trades.extend(bt.last_trades)
+            # Aggregate metrics sum independent strategy accounts; this is not shared-capital portfolio P&L.
+            combined = compute_metrics(all_trades, cfg.capital * total_runs)
+            self._bt_note(97, "Calculating performance", f"Compared {total_runs} strategies; {len(all_trades)} trades across independent runs.")
             self._bt_result = {
-                "style": cfg.style,
-                "data_source": data_source,
+                "style": cfg.style, "comparison_mode": "independent_strategy_runs",
+                "comparison_note": "Each strategy ran separately on the same candles with its own starting capital and risk limits. Combined totals are not a shared-capital portfolio result.",
+                "strategies_tested": total_runs, "data_source": data_source,
                 "candles": sum(len(frame) for frame in data.values()) + sum(len(frame) for frame in index_data.values()),
-                "metrics": metrics.as_dict(),
-                "equity_curve": metrics.equity_curve,
-                "by_strategy": {k: v.as_dict() for k, v in strat.items()},
-                "trades": [_trade_json(t) for t in bt.last_trades],
+                "metrics": combined.as_dict(), "equity_curve": combined.equity_curve,
+                "by_strategy": strategy_results, "strategy_diagnostics": all_diagnostics,
+                "trades": [_trade_json(t) for t in sorted(all_trades, key=lambda t: t.exit_time)],
                 "finished_at": datetime.now().isoformat(timespec="seconds"),
             }
         except InterruptedError:
