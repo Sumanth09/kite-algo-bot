@@ -167,7 +167,7 @@ function updateModeHint() {
   $("simOpts").style.display = feed === "sim" ? "flex" : "none";
   let msg, warn = false;
   if (feed === "sim" && mode === "paper") msg = "Offline demo: synthetic data, simulated fills.";
-  else if (feed === "sim" && mode === "live") { msg = "⚠ Live orders need the live Kite data feed — switch data feed to Live."; warn = true; }
+  else if (feed === "sim" && mode === "live") { msg = "⚠ Live orders need the Upstox live data feed — switch data feed to Live."; warn = true; }
   else if (feed === "live" && mode === "paper") msg = "Real Upstox market data → simulated fills (no real orders). Safe way to watch the bot live.";
   else { msg = "⚠ REAL market data AND REAL orders. Requires mode=live + ALLOW_LIVE=true + valid token."; warn = true; }
   $("modeHint").innerHTML = warn ? `<span class="neg">${msg}</span>` : msg;
