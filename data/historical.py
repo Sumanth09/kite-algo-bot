@@ -1,7 +1,7 @@
 """Historical OHLCV loader.
 
 Two backends:
-  * ``KiteHistorical`` — pulls candles from Kite Connect (needs a token map).
+  * ``UpstoxHistorical`` — pulls candles from Upstox V3 (needs instrument keys).
   * ``CsvHistorical``  — reads local CSVs for backtesting/offline dev.
 
 Both return a tidy pandas DataFrame indexed by timestamp with columns
@@ -10,6 +10,7 @@ Both return a tidy pandas DataFrame indexed by timestamp with columns
 from __future__ import annotations
 
 from pathlib import Path
+from urllib.parse import quote
 from datetime import datetime
 from typing import Dict, Optional
 
@@ -54,31 +55,36 @@ class CsvHistorical:
         return df
 
 
-class KiteHistorical:
-    """Fetch candles from Kite Connect."""
-
-    def __init__(self, kite, instruments: InstrumentMaster):
-        self._kite = kite
-        self._instruments = instruments
+class UpstoxHistorical:
+    """Fetch Upstox V3 candles using the official instrument_key."""
+    def __init__(self, access_token: str, instruments: InstrumentMaster):
+        self.access_token=access_token
+        self.instruments=instruments
 
     def load(self, symbol: str, start: datetime, end: datetime,
              interval: str = "minute") -> pd.DataFrame:
-        token = self._instruments.token(symbol)
-        if token is None:
-            logger.warning("No instrument token for %s", symbol)
+        import requests
+        key=self.instruments.token(symbol)
+        if not isinstance(key,str) or "|" not in key:
+            logger.warning("No Upstox instrument key for %s",symbol)
             return pd.DataFrame(columns=_COLUMNS)
+        units={"minute":("minutes","1"),"3minute":("minutes","3"),
+          "5minute":("minutes","5"),"10minute":("minutes","10"),
+          "15minute":("minutes","15"),"30minute":("minutes","30"),
+          "60minute":("hours","1"),"day":("days","1")}
+        unit,period=units.get(interval,("minutes","1"))
+        url=f"https://api.upstox.com/v3/historical-candle/{quote(key,safe='')}/{unit}/{period}/{end:%Y-%m-%d}/{start:%Y-%m-%d}"
         try:
-            raw = retry_with_backoff(
-                lambda: self._kite._kite.historical_data(  # noqa: SLF001
-                    token, start, end, interval
-                ),
-                retries=3,
-                on_error=lambda n, e: logger.warning("hist retry %d: %s", n, e),
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.error("Historical fetch failed for %s: %s", symbol, exc)
+            response=requests.get(url,headers={"Accept":"application/json",
+              "Authorization":f"Bearer {self.access_token}"},timeout=20)
+            response.raise_for_status()
+            candles=response.json().get("data",{}).get("candles",[])
+            if not candles: return pd.DataFrame(columns=_COLUMNS)
+            df=pd.DataFrame(candles,columns=["date","open","high","low","close","volume","oi"])
+            return _tidy(df.drop(columns=["oi"],errors="ignore"))
+        except Exception as exc:
+            logger.error("Upstox historical fetch failed for %s: %s",symbol,exc)
             return pd.DataFrame(columns=_COLUMNS)
-        return _tidy(pd.DataFrame(raw))
 
 
 def load_universe(loader, symbols, start, end, interval="minute") -> Dict[str, pd.DataFrame]:
