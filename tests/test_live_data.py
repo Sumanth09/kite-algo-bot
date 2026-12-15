@@ -34,6 +34,20 @@ def test_live_orders_with_sim_feed_rejected():
     assert r["ok"] is False and "Upstox live data feed" in r["error"]
 
 
+def test_upstox_connection_status_reports_disconnected_without_token(monkeypatch):
+    monkeypatch.delenv("UPSTOX_ACCESS_TOKEN", raising=False)
+    assert BotService().upstox_connection_status()["connected"] is False
+
+
+def test_upstox_connection_status_validates_profile(monkeypatch):
+    from broker.upstox_client import UpstoxBroker
+    monkeypatch.setenv("UPSTOX_ACCESS_TOKEN", "test-token")
+    monkeypatch.setattr(UpstoxBroker, "profile", lambda self: {"user_name": "Test User"})
+    result = BotService().upstox_connection_status()
+    assert result["connected"] is True
+    assert result["user"] == "Test User"
+
+
 def test_test_upstox_without_token(monkeypatch):
     monkeypatch.delenv("UPSTOX_ACCESS_TOKEN",raising=False)
     assert BotService().test_upstox()["ok"] is False
