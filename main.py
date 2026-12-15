@@ -1,4 +1,4 @@
-"""Kite Algo Bot — command-line entry point.
+"""Upstox Algo Bot — command-line entry point.
 
 Usage:
     python main.py backtest [--config config/config.yaml] [--synthetic] [--walkforward]
@@ -7,7 +7,7 @@ Usage:
     python main.py auth                                        # generate daily token
 
 Live mode is intentionally guarded: it runs only if config mode=live AND
-ALLOW_LIVE=true AND Kite credentials are present (see config/settings.py).
+ALLOW_LIVE=true AND Upstox credentials are present (see config/settings.py).
 """
 from __future__ import annotations
 
@@ -116,7 +116,7 @@ def _cmd_live(args) -> int:
     cfg = load_config(args.config)
     if cfg.mode is not Mode.LIVE:
         logger.error("Live guard blocked live mode. Set mode=live in config AND "
-                     "ALLOW_LIVE=true in .env, with valid Kite credentials.")
+                     "ALLOW_LIVE=true in .env, with valid Upstox credentials.")
         return 2
 
     orch = LiveOrchestrator(cfg)
@@ -128,7 +128,7 @@ def _cmd_live(args) -> int:
 
 
 def _cmd_auth(args) -> int:
-    from broker.auth_kite import main as auth_main
+    from broker.auth_upstox import main as auth_main
     return auth_main()
 
 
@@ -150,7 +150,7 @@ def _cmd_web(args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Kite Algo Bot")
+    p = argparse.ArgumentParser(description="Upstox Algo Bot")
     sub = p.add_subparsers(dest="command", required=True)
 
     common = argparse.ArgumentParser(add_help=False)
