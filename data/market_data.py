@@ -1,6 +1,6 @@
 """Live market-data engine.
 
-Aggregates Kite WebSocket ticks into fixed-interval OHLCV candles and maintains
+Aggregates Upstox quote updates into fixed-interval OHLCV candles and maintains
 a rolling DataFrame per symbol. Strategies consume completed candles via
 ``get_frame``; the execution layer consumes ticks via ``last_price``.
 
@@ -77,7 +77,7 @@ class CandleAggregator:
 
 
 class MarketDataEngine:
-    """Owns the Kite ticker and per-symbol aggregators."""
+    """Owns the Upstox quote poller and per-symbol aggregators."""
 
     def __init__(self, interval: str, instruments: InstrumentMaster, seed_maxlen: int = 500):
         self.interval = interval
