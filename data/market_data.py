@@ -10,6 +10,7 @@ so the engine's API kill switch can react.
 from __future__ import annotations
 
 import threading
+import time
 from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from typing import Callable, Deque, Dict, List, Optional
@@ -90,7 +91,9 @@ class MarketDataEngine:
         self._maxlen = seed_maxlen
         self.connected = False
         self._ticker = None
-        self._token_symbol: Dict[int, str] = {}
+        self._token_symbol: Dict[str, str] = {}
+        self._stop_event = threading.Event()
+        self._last_feed_ts: Dict[str, int] = {}
 
     # ---------- registration ----------
     def register_symbols(self, symbols: List[str]) -> None:
@@ -147,51 +150,45 @@ class MarketDataEngine:
                 cb(symbol, completed)
 
     # ---------- live ticker ----------
-    def start_live(self, api_key: str, access_token: str) -> None:
-        """Start the Kite WebSocket ticker in FULL mode."""
-        try:
-            from kiteconnect import KiteTicker
-        except ImportError as exc:  # pragma: no cover
-            raise RuntimeError("kiteconnect required for live data") from exc
-
-        tokens = [t for t in self._token_symbol]
-        ticker = KiteTicker(api_key, access_token)
-
-        def on_ticks(ws, ticks):  # noqa: ANN001
-            for t in ticks:
-                sym = self._token_symbol.get(t.get("instrument_token"))
-                if not sym:
-                    continue
-                price = float(t.get("last_price", 0.0))
-                vol = float(t.get("last_traded_quantity", 0) or 0)
-                ts = t.get("exchange_timestamp") or datetime.now()
-                self.ingest_tick(sym, price, vol, ts)
-
-        def on_connect(ws, response):  # noqa: ANN001
-            self.connected = True
-            ws.subscribe(tokens)
-            ws.set_mode(ws.MODE_FULL, tokens)
-            logger.info("WebSocket connected; subscribed %d tokens.", len(tokens))
-
-        def on_close(ws, code, reason):  # noqa: ANN001
-            self.connected = False
-            logger.warning("WebSocket closed: %s %s", code, reason)
-
-        def on_error(ws, code, reason):  # noqa: ANN001
-            self.connected = False
-            logger.error("WebSocket error: %s %s", code, reason)
-
-        ticker.on_ticks = on_ticks
-        ticker.on_connect = on_connect
-        ticker.on_close = on_close
-        ticker.on_error = on_error
-        self._ticker = ticker
-        ticker.connect(threaded=True)
+    def start_live(self, access_token: str) -> None:
+        """Poll Upstox LTP quotes in a background thread and feed the same candle engine."""
+        import requests
+        keys = list(self._token_symbol)
+        if not keys:
+            raise RuntimeError("No Upstox instrument keys are registered.")
+        self._stop_event.clear()
+        session = requests.Session()
+        session.headers.update({"Accept": "application/json", "Authorization": f"Bearer {access_token}"})
+        def poll():
+            while not self._stop_event.is_set():
+                try:
+                    response = session.get("https://api.upstox.com/v3/market-quote/ltp",
+                        params={"instrument_key": ",".join(keys)}, timeout=12)
+                    response.raise_for_status()
+                    rows = (response.json() or {}).get("data", {})
+                    now = datetime.now()
+                    for key, row in rows.items():
+                        sym = self._token_symbol.get(key)
+                        if not sym: continue
+                        ltt = int(row.get("ltt") or 0)
+                        if ltt and self._last_feed_ts.get(sym) == ltt: continue
+                        if ltt: self._last_feed_ts[sym] = ltt
+                        price = float(row.get("last_price") or 0)
+                        if price <= 0: continue
+                        ts = datetime.fromtimestamp(ltt / 1000) if ltt else now
+                        vol = float(row.get("ltq") or 0)
+                        self.ingest_tick(sym, price, vol, ts)
+                    self.connected = True
+                except Exception as exc:
+                    self.connected = False
+                    logger.warning("Upstox quote polling failed: %s", exc)
+                self._stop_event.wait(1.0)
+        self._ticker = threading.Thread(target=poll, name="upstox-market-data", daemon=True)
+        self._ticker.start()
+        logger.info("Upstox live quote polling started for %d instruments.", len(keys))
 
     def stop(self) -> None:
-        if self._ticker is not None:
-            try:
-                self._ticker.close()
-            except Exception:  # noqa: BLE001
-                pass
+        self._stop_event.set()
+        if self._ticker is not None and hasattr(self._ticker, "join"):
+            self._ticker.join(timeout=3)
         self.connected = False
