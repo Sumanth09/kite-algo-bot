@@ -80,12 +80,12 @@ class LiveOrchestrator:
         (paper-on-live-data). Requires a valid Kite session — NOT ALLOW_LIVE,
         since it never places orders.
         """
-        from broker.kite_client import KiteBroker
-        if isinstance(self.broker, KiteBroker):
+        from broker.upstox_client import UpstoxBroker
+        if isinstance(self.broker, UpstoxBroker):
             return self.broker
         if self._data_client is None:
-            self._data_client = KiteBroker(
-                self.cfg.kite_api_key, self.cfg.kite_access_token,
+            self._data_client = UpstoxBroker(
+                self.cfg.upstox_access_token, instruments=self.instruments,
                 per_second=self.cfg.execution.max_orders_per_second,
                 per_day=self.cfg.execution.max_orders_per_day,
             )
@@ -94,10 +94,10 @@ class LiveOrchestrator:
     # ------------------------------------------------------------------
     def _build_broker(self) -> BrokerBase:
         if self.cfg.mode is Mode.LIVE:
-            from broker.kite_client import KiteBroker
-            logger.warning("Constructing LIVE Kite broker.")
-            return KiteBroker(
-                self.cfg.kite_api_key, self.cfg.kite_access_token,
+            from broker.upstox_client import UpstoxBroker
+            logger.warning("Constructing LIVE Upstox broker.")
+            return UpstoxBroker(
+                self.cfg.upstox_access_token, instruments=self.instruments,
                 per_second=self.cfg.execution.max_orders_per_second,
                 per_day=self.cfg.execution.max_orders_per_day,
                 retries=self.cfg.execution.order_retry,
@@ -166,25 +166,23 @@ class LiveOrchestrator:
             self.md.on_tick(self.broker.on_price)
 
     def prepare_live(self, lookback_days: int = 5) -> Dict[str, int]:
-        """Wire up REAL Kite data: instruments, history seed, intelligence.
+        """Wire up REAL Upstox data: instruments, history seed, intelligence.
 
         Used for both 'paper on live data' (PaperBroker) and 'live orders'
-        (KiteBroker). Fetches instrument tokens across NSE + any driver exchanges,
+        (UpstoxBroker). Fetches instrument keys for NSE instruments,
         seeds indicator history, and resolves the intermarket driver map. Returns
         a small summary the UI can display.
         """
         from datetime import timedelta
-        from data.historical import KiteHistorical, load_universe
+        from data.historical import UpstoxHistorical, load_universe
 
         self.data_feed = "live"
         dc = self.data_client()
         symbols = self.cfg.universe + self.cfg.index_symbols
-        self.instruments.load_from_kite(dc, symbols, exchanges=("NSE",))
-        resolved_drivers = self.instruments.load_drivers_from_kite(
-            dc, self.cfg.intermarket.kite_symbol_map
-        )
+        self.instruments.load_from_upstox(symbols)
+        resolved_drivers = self.instruments.load_drivers_from_upstox(self.cfg.intermarket.upstox_symbol_map)
 
-        hist = KiteHistorical(dc, self.instruments)
+        hist = UpstoxHistorical(self.cfg.upstox_access_token, self.instruments)
         now = datetime.now()
         # Daily style needs more calendar history than intraday.
         span = 400 if not self.cfg.intraday else lookback_days
@@ -260,13 +258,13 @@ class LiveOrchestrator:
             return
 
         self._running = True
-        feed = "LIVE Kite feed" if self.data_feed == "live" else "replay"
+        feed = "LIVE Upstox feed" if self.data_feed == "live" else "replay"
         self.notifier.send(f"Session start ({self.cfg.mode.value} · {feed}). "
                            f"Universe={len(self.cfg.universe)} symbols.")
         # Start the real websocket whenever the data feed is live — this is what
         # makes 'paper on live data' (PaperBroker + real ticks) work.
         if self.data_feed == "live":
-            self.md.start_live(self.cfg.kite_api_key, self.cfg.kite_access_token)
+            self.md.start_live(self.cfg.upstox_access_token)
 
         try:
             self._session_loop(poll_seconds)
