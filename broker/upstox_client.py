@@ -100,16 +100,18 @@ class UpstoxBroker(BrokerBase):
 
     def modify_order(self, order_id: str, **changes) -> Order:
         self._throttle()
-        payload={"order_id":order_id}
-        if "price" in changes and changes["price"] is not None: payload["price"]=float(changes["price"])
-        if "trigger_price" in changes and changes["trigger_price"] is not None: payload["trigger_price"]=float(changes["trigger_price"])
+        payload={"order_id":order_id,"validity":"DAY","order_type":"SL-M","price":0,
+                 "trigger_price":float(changes.get("trigger_price") or 0)}
+        if "price" in changes and changes["price"] is not None:
+            payload["price"]=float(changes["price"])
+            payload["order_type"]="SL" if payload["price"] else "SL-M"
         if "quantity" in changes: payload["quantity"]=int(changes["quantity"])
         self._request("PUT", f"{HFT}/v3/order/modify", json=payload)
         return self.order_status(order_id)
 
     def cancel_order(self, order_id: str) -> None:
         self._throttle()
-        self._request("DELETE", f"{HFT}/v2/order/cancel", params={"order_id":order_id})
+        self._request("DELETE", f"{HFT}/v3/order/cancel", params={"order_id":order_id})
 
     def order_status(self, order_id: str) -> Order:
         rows=self._request("GET", f"{API}/v2/order/details", params={"order_id":order_id})
