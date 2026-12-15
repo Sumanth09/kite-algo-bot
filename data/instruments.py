@@ -44,7 +44,8 @@ class InstrumentMaster:
         loaded=0
         for row in rows:
             segment=row.get("segment","")
-            if segment not in ("NSE_EQ","NSE_INDEX") or row.get("instrument_type") not in ("EQ","INDEX"): continue
+            # NIFTY 500 includes NSE-listed REIT/InvIT (RR) and trade-to-trade (BE) constituents too.
+            if segment not in ("NSE_EQ","NSE_INDEX") or row.get("instrument_type") not in ("EQ","INDEX","BE","RR"): continue
             if segment == "NSE_INDEX":
                 sym=(row.get("name") or row.get("trading_symbol") or "").strip()
                 upper=sym.upper()
