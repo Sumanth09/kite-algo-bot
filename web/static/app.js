@@ -1,4 +1,4 @@
-// Kite Algo Bot dashboard — vanilla JS control panel.
+// Upstox Algo Bot dashboard — vanilla JS control panel.
 const $ = (id) => document.getElementById(id);
 const api = async (path, method = "GET", body = null) => {
   const opts = { method, headers: { "Content-Type": "application/json" } };
@@ -104,16 +104,13 @@ $("btnSave").onclick = async () => {
   toast("Saved to config.yaml.");
 };
 
-// ---------- kite auth ----------
+// ---------- Upstox OAuth ----------
 $("btnAuthUrl").onclick = async () => {
   const r = await api("/api/auth/url");
   $("authUrlBox").innerHTML = r.ok
-    ? `<a href="${r.url}" target="_blank" rel="noopener">Open Kite login ↗</a>`
+    ? `<a href="${r.url}" target="_blank" rel="noopener">Continue to Upstox login ↗</a>`
     : `<span class="neg">${r.error}</span>`;
-};
-$("btnAuthToken").onclick = async () => {
-  const r = await api("/api/auth/token", "POST", { request_token: $("reqToken").value });
-  $("authMsg").innerHTML = r.ok ? `<span class="pos">${r.message}</span>` : `<span class="neg">${r.error}</span>`;
+  if (r.ok) window.open(r.url, "_blank", "noopener");
 };
 
 // ---------- backtest ----------
@@ -171,25 +168,25 @@ function updateModeHint() {
   let msg, warn = false;
   if (feed === "sim" && mode === "paper") msg = "Offline demo: synthetic data, simulated fills.";
   else if (feed === "sim" && mode === "live") { msg = "⚠ Live orders need the live Kite data feed — switch data feed to Live."; warn = true; }
-  else if (feed === "live" && mode === "paper") msg = "Real Kite market data → simulated fills (no real orders). Safe way to watch the bot live.";
+  else if (feed === "live" && mode === "paper") msg = "Real Upstox market data → simulated fills (no real orders). Safe way to watch the bot live.";
   else { msg = "⚠ REAL market data AND REAL orders. Requires mode=live + ALLOW_LIVE=true + valid token."; warn = true; }
   $("modeHint").innerHTML = warn ? `<span class="neg">${msg}</span>` : msg;
 }
 $("sesData").onchange = updateModeHint;
 $("sesMode").onchange = updateModeHint;
 
-$("btnKiteTest").onclick = async () => {
-  $("kiteTestMsg").textContent = "Testing…";
-  const r = await api("/api/kite/test");
-  if (!r.ok) { $("kiteTestMsg").innerHTML = `<span class="neg">${r.error}</span>`; return; }
+$("btnUpstoxTest").onclick = async () => {
+  $("upstoxTestMsg").textContent = "Testing…";
+  const r = await api("/api/upstox/test");
+  if (!r.ok) { $("upstoxTestMsg").innerHTML = `<span class="neg">${r.error}</span>`; return; }
   const chips = Object.entries(r.ltps || {}).map(([k, v]) => `${k} ${fmt(v, 2)}`).join(" · ");
-  $("kiteTestMsg").innerHTML = `<span class="pos">Connected as ${r.user}.</span> ${chips}`;
+  $("upstoxTestMsg").innerHTML = `<span class="pos">Connected to Upstox as ${r.user}.</span> ${chips}`;
 };
 
 $("btnStart").onclick = async () => {
   const feed = $("sesData").value, mode = $("sesMode").value;
-  if (mode === "live" && !confirm("Start LIVE trading? Real orders may be placed on your Zerodha account.")) return;
-  if (feed === "live" && mode === "paper" && !confirm("Connect to the LIVE Kite market feed? (No real orders — simulated fills.)")) return;
+  if (mode === "live" && !confirm("Start LIVE trading? Real orders may be placed on your Upstox account.")) return;
+  if (feed === "live" && mode === "paper" && !confirm("Connect to the LIVE Upstox market feed? (No real orders — simulated fills.)")) return;
   const r = await api("/api/session/start", "POST", {
     mode, data_feed: feed, style: $("sesStyle").value || null,
     days: Number($("sesDays").value), speed: Number($("sesSpeed").value),
