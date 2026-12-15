@@ -15,12 +15,12 @@ capital → scale slowly.
 
 ## Account & API
 - [ ] Upstox API subscription active; app key/secret correct in `.env`.
-- [ ] Fresh `UPSTOX_ACCESS_TOKEN` generated **today** (`python main.py auth`).
+- [ ] Upstox OAuth connected from dashboard; token is valid (expires 3:30 AM IST the following day).
 - [ ] Sufficient margin/funds in the account for the configured `capital`.
 - [ ] Static-IP VM (or reliable machine), clock synced, supervised process.
 
 ## Configuration sanity
-- [ ] `mode: live` in config **and** `ALLOW_LIVE=true` in `.env`.
+- [ ] `mode: live` in config **and** `ALLOW_LIVE=true` in Bot-Hosting environment.
 - [ ] `capital` matches what you actually intend to risk.
 - [ ] `risk.max_risk_per_trade_pct` conservative (start ≤ 0.5%).
 - [ ] `risk.max_daily_loss_pct` and `max_drawdown_pct` set to amounts you can
