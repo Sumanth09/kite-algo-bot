@@ -37,6 +37,7 @@ class BotService:
         self.config_path = str((_ROOT / config_path) if not os.path.isabs(config_path) else config_path)
         self.overrides: Dict[str, Any] = {}
         self._lock = threading.Lock()
+        self._oauth_state = None
 
         # session state
         self._orch = None
@@ -353,30 +354,15 @@ class BotService:
             self._session_meta["active"] = False
 
     def _start_live_data(self, mode: str) -> Dict[str, Any]:
-        """Start a session on the REAL Kite data feed.
-
-        ``mode='paper'`` -> real ticks, PaperBroker fills (no real orders).
-        ``mode='live'``  -> real ticks + real orders (requires the live-arm guard).
-        Both need a valid Kite session (api_key + access token).
-        """
-        if not (os.getenv("KITE_API_KEY") and os.getenv("KITE_ACCESS_TOKEN")):
-            return {"ok": False, "error": "Live data needs a Kite session — set "
-                    "KITE_API_KEY in .env and generate today's access token "
-                    "(Setup → Zerodha login)."}
-        try:
-            import kiteconnect  # noqa: F401
-        except ImportError:
-            return {"ok": False, "error": "kiteconnect not installed (pip install kiteconnect)."}
-
+        """Start Upstox live market data with paper or guarded live execution."""
+        if not (os.getenv("UPSTOX_API_KEY") and os.getenv("UPSTOX_ACCESS_TOKEN")):
+            return {"ok": False, "error": "Connect Upstox first: configure UPSTOX_API_KEY, UPSTOX_API_SECRET and UPSTOX_REDIRECT_URI, then use Setup → Connect Upstox."}
         cfg = self.load_app_config(mode)
         if mode == "live" and cfg.mode is not Mode.LIVE:
-            return {"ok": False, "error": "Live orders not armed: set mode=live in "
-                    "config, ALLOW_LIVE=true in .env, and valid credentials."}
+            return {"ok": False, "error": "Live orders are not armed. Keep ALLOW_LIVE=false until Upstox connection and paper testing are complete."}
         self._stop_flag = False
         self._progress = 0.0
-        self._session_thread = threading.Thread(
-            target=self._run_live_session, args=(cfg, mode), daemon=True
-        )
+        self._session_thread = threading.Thread(target=self._run_live_session,args=(cfg,mode),daemon=True)
         self._session_thread.start()
         return {"ok": True, "mode": mode, "data_feed": "live"}
 
@@ -399,28 +385,23 @@ class BotService:
         finally:
             self._session_meta["active"] = False
 
-    def test_kite(self) -> Dict[str, Any]:
-        """Verify Kite connectivity and return a few live LTPs (no orders)."""
-        api_key = os.getenv("KITE_API_KEY", "")
-        token = os.getenv("KITE_ACCESS_TOKEN", "")
-        if not (api_key and token):
-            return {"ok": False, "error": "Set KITE_API_KEY and generate an access token first."}
+    def test_upstox(self) -> Dict[str, Any]:
+        """Verify Upstox profile and quote connectivity without placing orders."""
+        token=os.getenv("UPSTOX_ACCESS_TOKEN","")
+        if not token: return {"ok":False,"error":"Upstox is not connected yet. Complete the OAuth setup first."}
         try:
-            from kiteconnect import KiteConnect
-        except ImportError:
-            return {"ok": False, "error": "kiteconnect not installed (pip install kiteconnect)."}
-        try:
-            kite = KiteConnect(api_key=api_key)
-            kite.set_access_token(token)
-            profile = kite.profile()
-            cfg = self.load_app_config("paper")
-            keys = [f"NSE:{s}" for s in (cfg.universe[:5] + cfg.index_symbols)]
-            ltp = kite.ltp(keys)
-            samples = {k.split(":", 1)[-1]: round(v["last_price"], 2) for k, v in ltp.items()}
-            return {"ok": True, "user": profile.get("user_name") or profile.get("user_id"),
-                    "ltps": samples}
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "error": str(exc)}
+            from broker.upstox_client import UpstoxBroker
+            from data.instruments import InstrumentMaster
+            cfg=self.load_app_config("paper")
+            instruments=InstrumentMaster()
+            instruments.load_from_upstox(cfg.universe[:5]+cfg.index_symbols)
+            client=UpstoxBroker(token,instruments=instruments)
+            profile=client.profile()
+            samples={s:round(p,2) for s in cfg.universe[:5]+cfg.index_symbols if (p:=client.ltp(s)) is not None}
+            return {"ok":True,"user":profile.get("user_name") or profile.get("user_id"),"ltps":samples}
+        except Exception as exc:
+            logger.exception("Upstox connection test failed")
+            return {"ok":False,"error":str(exc)}
 
     def stop_session(self) -> Dict[str, Any]:
         self._stop_flag = True
@@ -488,33 +469,30 @@ class BotService:
         return out
 
     # ==================================================================
-    # Kite auth
+    # Upstox OAuth
     # ==================================================================
-    def kite_login_url(self) -> Dict[str, Any]:
-        api_key = os.getenv("KITE_API_KEY", "")
-        if not api_key:
-            return {"ok": False, "error": "Set KITE_API_KEY in .env first."}
+    def upstox_login_url(self) -> Dict[str, Any]:
         try:
-            from kiteconnect import KiteConnect
-            return {"ok": True, "url": KiteConnect(api_key=api_key).login_url()}
-        except ImportError:
-            return {"ok": False, "error": "kiteconnect not installed (pip install kiteconnect)."}
+            import secrets
+            from broker.auth_upstox import authorization_url
+            self._oauth_state=secrets.token_urlsafe(32)
+            return {"ok":True,"url":authorization_url(self._oauth_state)}
+        except Exception as exc:
+            return {"ok":False,"error":str(exc)}
 
-    def kite_exchange_token(self, request_token: str) -> Dict[str, Any]:
-        api_key = os.getenv("KITE_API_KEY", "")
-        api_secret = os.getenv("KITE_API_SECRET", "")
-        if not (api_key and api_secret):
-            return {"ok": False, "error": "Set KITE_API_KEY and KITE_API_SECRET in .env."}
+    def upstox_oauth_callback(self, code: str, state: str) -> Dict[str, Any]:
         try:
-            from kiteconnect import KiteConnect
-            kite = KiteConnect(api_key=api_key)
-            data = kite.generate_session(request_token.strip(), api_secret=api_secret)
-            token = data["access_token"]
-            _write_env_var(_ROOT / ".env", "KITE_ACCESS_TOKEN", token)
-            os.environ["KITE_ACCESS_TOKEN"] = token
-            return {"ok": True, "message": "Access token saved to .env."}
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "error": str(exc)}
+            from broker.auth_upstox import exchange_code
+            data=exchange_code(code,self._oauth_state,state)
+            token=data["access_token"]
+            _write_env_var(_ROOT/".env","UPSTOX_ACCESS_TOKEN",token)
+            os.environ["UPSTOX_ACCESS_TOKEN"]=token
+            self._oauth_state=None
+            return {"ok":True,"message":"Upstox connected successfully. Access token saved on the application server."}
+        except Exception as exc:
+            logger.exception("Upstox OAuth callback failed")
+            return {"ok":False,"error":str(exc)}
+
 
 
 # ======================================================================
