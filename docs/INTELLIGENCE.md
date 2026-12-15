@@ -70,7 +70,7 @@ earnings call. Event-driven strategies (default: `gap_and_go`) are exempt.
   proxy) and **signed** stock/sector→driver maps (e.g. oil marketers are −crude,
   IT/pharma are +USDINR as exporters, banks lean on Bank Nifty and −VIX).
 - **connectors.py** — `FrameIntermarketSource` (in-memory frames for
-  backtest/paper) and `KiteIntermarketSource` (live, via a driver→Kite-symbol
+  backtest/paper) and `UpstoxIntermarketSource` (live, via a driver→Upstox-symbol
   map). Missing drivers are skipped.
 - **analyzer.py** — `IntermarketAnalyzer`: each driver's recent direction ×
   its signed weight → net confirmation in [−1,+1], side-adjusted → `intermarket_score`
@@ -111,7 +111,7 @@ python main.py backtest --synthetic --days 15
 # Paper (offline replay) drives the full event+intermarket funnel:
 python main.py paper --days 15
 
-# Live: set intermarket.kite_symbol_map for driver data, add "nse" to
+# Live: set intermarket.upstox_symbol_map for driver data, add "nse" to
 # events.sources for live disclosures, then:
 python main.py live --config config/config.yaml
 ```
