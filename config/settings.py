@@ -104,8 +104,8 @@ class IntermarketConfig:
     lookback: int = 60
     contradiction_threshold: float = 25.0    # intermarket_score <= this -> veto
     drivers: List[str] = field(default_factory=list)   # empty = use defaults
-    # Optional: canonical driver -> Kite tradingsymbol for live data.
-    kite_symbol_map: Dict[str, str] = field(default_factory=dict)
+    # Optional: canonical driver -> Upstox instrument_key for live data.
+    upstox_symbol_map: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -129,7 +129,7 @@ class AppConfig:
     universe: List[str] = field(default_factory=list)
     universe_preset: str = ""                 # e.g. "nifty100"; expands universe
     index_symbols: List[str] = field(default_factory=lambda: ["NIFTY 50", "NIFTY BANK"])
-    bar_interval: str = "minute"             # Kite historical interval
+    bar_interval: str = "minute"             # Upstox historical interval
     strategies: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     risk: RiskConfig = field(default_factory=RiskConfig)
     execution: ExecutionConfig = field(default_factory=ExecutionConfig)
@@ -142,9 +142,10 @@ class AppConfig:
     log_level: str = "INFO"
 
     # Secrets (env only — never persisted to YAML)
-    kite_api_key: str = ""
-    kite_api_secret: str = ""
-    kite_access_token: str = ""
+    upstox_api_key: str = ""
+    upstox_api_secret: str = ""
+    upstox_redirect_uri: str = ""
+    upstox_access_token: str = ""
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     allow_live: bool = False
@@ -208,9 +209,10 @@ def load_config(path: Path | str | None = None, cli_overrides: Dict[str, Any] | 
     cfg.decision = DecisionConfig(**{**DecisionConfig().__dict__, **raw.get("decision", {})})
 
     # --- Secrets from environment only ---
-    cfg.kite_api_key = os.getenv("KITE_API_KEY", "")
-    cfg.kite_api_secret = os.getenv("KITE_API_SECRET", "")
-    cfg.kite_access_token = os.getenv("KITE_ACCESS_TOKEN", "")
+    cfg.upstox_api_key = os.getenv("UPSTOX_API_KEY", "")
+    cfg.upstox_api_secret = os.getenv("UPSTOX_API_SECRET", "")
+    cfg.upstox_redirect_uri = os.getenv("UPSTOX_REDIRECT_URI", "")
+    cfg.upstox_access_token = os.getenv("UPSTOX_ACCESS_TOKEN", "")
     cfg.telegram_bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "")
     cfg.telegram_chat_id = os.getenv("TELEGRAM_CHAT_ID", "")
     cfg.allow_live = os.getenv("ALLOW_LIVE", "false").strip().lower() == "true"
@@ -249,9 +251,9 @@ def _enforce_live_guard(cfg: AppConfig) -> None:
         )
         cfg.mode = Mode.PAPER
         return
-    if not (cfg.kite_api_key and cfg.kite_access_token):
+    if not (cfg.upstox_api_key and cfg.upstox_access_token):
         logger.error(
-            "mode=live but Kite credentials are missing. Downgrading to PAPER."
+            "mode=live but Upstox credentials are missing. Downgrading to PAPER."
         )
         cfg.mode = Mode.PAPER
         return
