@@ -57,7 +57,7 @@ def build_intelligence(
     """Construct the full intelligence stack from config.
 
     Args:
-        intermarket_source: driver-data source (frames in backtest, Kite live).
+        intermarket_source: driver-data source (frames in backtest, Upstox live).
         extra_event_connectors: e.g. an NSE connector for live disclosures.
         preload_events: events to seed the store with (synthetic/CSV backtest).
         persist_events: write event history/features to disk.
