@@ -385,6 +385,20 @@ class BotService:
         finally:
             self._session_meta["active"] = False
 
+    def upstox_connection_status(self) -> Dict[str, Any]:
+        """Return authenticated Upstox connection state without exposing credentials."""
+        token = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
+        if not token:
+            return {"connected": False, "message": "Upstox is not connected."}
+        try:
+            from broker.upstox_client import UpstoxBroker
+            profile = UpstoxBroker(token).profile()
+            user = profile.get("user_name") or profile.get("user_id")
+            return {"connected": True, "user": user, "message": "Upstox is connected."}
+        except Exception as exc:
+            logger.warning("Upstox connection status check failed: %s", exc)
+            return {"connected": False, "message": "Upstox is not connected. Reconnect to refresh authorization."}
+
     def test_upstox(self) -> Dict[str, Any]:
         """Verify Upstox profile and quote connectivity without placing orders."""
         token=os.getenv("UPSTOX_ACCESS_TOKEN","")
