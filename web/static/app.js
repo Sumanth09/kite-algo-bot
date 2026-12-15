@@ -105,12 +105,36 @@ $("btnSave").onclick = async () => {
 };
 
 // ---------- Upstox OAuth ----------
+async function refreshUpstoxConnection() {
+  const status = $("authStatus");
+  if (!status) return;
+  try {
+    const r = await api("/api/auth/status");
+    if (r.connected) {
+      $("btnAuthUrl").textContent = "Reconnect Upstox";
+      status.innerHTML = `<span class="pos">● Upstox is connected${r.user ? " as " + r.user : ""}.</span>`;
+    } else {
+      $("btnAuthUrl").textContent = "Connect Upstox";
+      status.innerHTML = `<span class="muted">● ${r.message || "Upstox is not connected."}</span>`;
+    }
+  } catch (e) {
+    status.textContent = "Unable to check Upstox connection status right now.";
+  }
+}
+window.addEventListener("focus", refreshUpstoxConnection);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refreshUpstoxConnection();
+});
+
 $("btnAuthUrl").onclick = async () => {
   const r = await api("/api/auth/url");
   $("authUrlBox").innerHTML = r.ok
     ? `<a href="${r.url}" target="_blank" rel="noopener">Continue to Upstox login ↗</a>`
     : `<span class="neg">${r.error}</span>`;
-  if (r.ok) window.open(r.url, "_blank", "noopener");
+  if (r.ok) {
+    $("authStatus").textContent = "Waiting for Upstox authorization…";
+    window.open(r.url, "_blank", "noopener");
+  }
 };
 
 // ---------- backtest ----------
@@ -268,5 +292,6 @@ function renderDecisions(dec) {
 }
 
 loadConfig();
+refreshUpstoxConnection();
 updateModeHint();
 pollStatus();
