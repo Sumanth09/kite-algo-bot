@@ -1,6 +1,6 @@
 """Broker abstraction.
 
-Every execution path (live Kite, paper, backtest) implements ``BrokerBase`` so
+Every execution path (live Upstox, paper, backtest) implements ``BrokerBase`` so
 the rest of the system never imports a broker SDK directly. This is what makes
 paper/live swap-in safe.
 """
