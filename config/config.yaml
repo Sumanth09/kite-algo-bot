@@ -1,5 +1,5 @@
 # =====================================================================
-# Kite Algo Bot — main configuration
+# Upstox Algo Bot — main configuration
 # Secrets (API keys, tokens) live in .env, NOT here.
 # =====================================================================
 
@@ -12,7 +12,7 @@ mode: paper
 style: intraday
 
 capital: 200000            # deployable capital in INR
-bar_interval: minute        # Kite historical interval: minute/3minute/5minute/...
+bar_interval: minute        # Upstox historical interval: minute/3minute/5minute/...
 log_level: INFO
 
 # Tradable universe — favour liquid large-caps + index instruments.
@@ -168,13 +168,13 @@ intermarket:
   contradiction_threshold: 25.0    # intermarket_score <= this -> veto the trade
   drivers: [NIFTY 50, NIFTY BANK, USDINR, CRUDEOIL, GOLD, INDIAVIX, GLOBAL_EQ]
   # LIVE DATA: indices (NIFTY 50 / NIFTY BANK) resolve automatically from the NSE
-  # feed. Other drivers live on other Kite segments — map canonical name ->
+  # feed. Other drivers live on other Upstox instrument master — map canonical name ->
   # "EXCHANGE:TRADINGSYMBOL" (use the CURRENT active contract; these roll monthly):
-  #   CDS = currency, MCX = commodities, NFO = index/stock F&O.
+  #   Use the Upstox instrument_key for each canonical driver.
   # Unmapped drivers are simply skipped (the analyzer degrades gracefully).
-  kite_symbol_map: {}
+  upstox_symbol_map: {}
   # Example (update the contract months before use):
-  # kite_symbol_map:
+  # upstox_symbol_map:
   #   USDINR:   "CDS:USDINR25JULFUT"
   #   CRUDEOIL: "MCX:CRUDEOIL25JULFUT"
   #   GOLD:     "MCX:GOLDM25AUGFUT"
