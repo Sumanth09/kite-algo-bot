@@ -25,7 +25,7 @@ python main.py web --port 9000     # custom port
   selected style.
 - **Apply settings** = session-scoped overrides (config.yaml untouched).
   **Save to config.yaml** persists them.
-- **Zerodha login** — generate the Kite login URL, paste the `request_token`
+- **Upstox login** — generate the Upstox OAuth login URL, paste the `request_token`
   from the redirect, exchange it; the daily access token is written to `.env`.
 
 ### 2. Backtest
@@ -37,21 +37,21 @@ an **equity curve**, a per-strategy table, and the full **trade blotter**.
 ### 3. Paper / Live
 Two independent dimensions:
 
-- **Data feed** — `Simulated` (offline synthetic replay) or `Live (Kite)` (real
-  websocket ticks + historical seed from Kite).
-- **Execution** — `Paper` (PaperBroker, no real orders) or `Live` (KiteBroker,
+- **Data feed** — `Simulated` (offline synthetic replay) or `Live (Upstox)` (real
+  websocket ticks + historical seed from Upstox).
+- **Execution** — `Paper` (PaperBroker, no real orders) or `Live` (UpstoxBroker,
   real orders — guarded).
 
 The useful combinations:
 
 | Data feed | Execution | What it does |
 |-----------|-----------|--------------|
-| Simulated | Paper | Offline demo (no Kite needed) |
-| **Live (Kite)** | **Paper** | **Real market data, simulated fills — watch the bot on the live market safely** |
-| Live (Kite) | Live | Real data + real orders (needs `mode=live` + `ALLOW_LIVE=true` + token) |
+| Simulated | Paper | Offline demo (no Upstox needed) |
+| **Live (Upstox)** | **Paper** | **Real market data, simulated fills — watch the bot on the live market safely** |
+| Live (Upstox) | Live | Real data + real orders (needs `mode=live` + `ALLOW_LIVE=true` + token) |
 | Simulated | Live | Rejected (nonsensical) |
 
-**Test Kite connection** button verifies your session and prints a few live LTPs
+**Test Upstox connection** button verifies your session and prints a few live LTPs
 before you start. When a live session runs, the panel shows **websocket
 connected / down** plus streaming LTPs.
 
@@ -74,7 +74,7 @@ connected / down** plus streaming LTPs.
 | Session → Start (paper) | `start_session` (thread) | `LiveOrchestrator` + paced `ReplayFeeder` |
 | Session → Start (live) | `_start_live` | `LiveOrchestrator.run` (guarded) |
 | status/positions/decisions/trades | `status` / `decisions` / `trades` | reads pipeline state + `logs/decisions_<run>.jsonl` |
-| Kite login | `kite_login_url` / `kite_exchange_token` | Kite Connect session, writes `.env` |
+| Upstox OAuth login | `upstox_login_url` / `upstox_exchange_token` | Upstox API session, writes `.env` |
 
 ## Notes
 - Config edits are **session-scoped** until you click *Save to config.yaml*
