@@ -113,7 +113,7 @@ class ExecutionEngine:
         if pos.sl_order_id is None:
             return
         try:
-            self.broker.modify_order(pos.sl_order_id, trigger_price=new_stop, price=new_stop)
+            self.broker.modify_order(pos.sl_order_id, trigger_price=new_stop, **({} if self.cfg.use_slm_for_stops else {"price": new_stop}))
             pos.stop_loss = new_stop
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed to modify stop for %s: %s", pos.symbol, exc)
