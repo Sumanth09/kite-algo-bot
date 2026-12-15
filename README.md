@@ -55,7 +55,7 @@ Upstox market feed ─▶│ MarketData   │───────────�
 |-------|--------|----------------|
 | Config | `config/settings.py` | Typed config, secrets from env, **live-guard** |
 | Broker | `broker/upstox_client.py`, `broker/paper_broker.py` | Orders, throttling, retries, fills |
-| Data | `data/market_data.py`, `data/historical.py`, `data/instruments.py` | Live ticks→candles, history, tick/lot sizes |
+| Data | `data/market_data.py`, `data/historical.py`, `data/instruments.py` | Live quote polling→candles, history, tick/lot sizes |
 | Strategies | `strategies/*.py` | 7 rule-based setups + shared feature builders |
 | Scoring | `signals/scoring.py` | Weighted 0–100 technical conviction score |
 | **Event intel** | `intelligence/events/` | Company/market event monitoring, blackout windows, `event_score` |
@@ -111,10 +111,10 @@ pytest -q
 
 ## Going live (short version — read the full guides first)
 
-1. Open the dashboard → Setup → Connect Upstox. Complete OAuth; the server saves the access token.
-2. In `.env`: set `ALLOW_LIVE=true` and real `UPSTOX_API_KEY`/`UPSTOX_API_SECRET`.
-3. In `config/config.yaml`: set `mode: live`, review `risk:` and `universe:`.
-4. `python main.py live --config config/config.yaml`
+1. Register `https://YOUR-BOT-DOMAIN/api/auth/callback` as the Upstox app redirect URI; set `UPSTOX_API_KEY`, `UPSTOX_API_SECRET` and `UPSTOX_REDIRECT_URI` in the host environment.\n2. Open the dashboard → Setup → Connect Upstox. Complete OAuth; the server saves the access token.
+3. Keep live disabled until paper validation; only then set `ALLOW_LIVE=true` in the host environment.
+4. In `config/config.yaml`: set `mode: live`, review `risk:` and `universe:`.
+5. `python main.py live --config config/config.yaml`
 
 Full instructions: [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) ·
 Pre-flight: [`docs/LIVE_CHECKLIST.md`](docs/LIVE_CHECKLIST.md) ·
