@@ -45,10 +45,13 @@ class InstrumentMaster:
         for row in rows:
             segment=row.get("segment","")
             if segment not in ("NSE_EQ","NSE_INDEX") or row.get("instrument_type") not in ("EQ","INDEX"): continue
-            sym=row.get("trading_symbol") or row.get("short_name") or ""
-            upper=sym.upper()
-            if upper in ("NIFTY 50","NIFTY50"): sym="NIFTY 50"
-            elif upper in ("NIFTY BANK","BANK NIFTY","NIFTYBANK"): sym="NIFTY BANK"
+            if segment == "NSE_INDEX":
+                sym=(row.get("name") or row.get("trading_symbol") or "").strip()
+                upper=sym.upper()
+                if upper == "NIFTY 50": sym="NIFTY 50"
+                elif upper == "NIFTY BANK": sym="NIFTY BANK"
+            else:
+                sym=(row.get("trading_symbol") or row.get("short_name") or "").strip()
             norm=sym.upper()
             if wanted and norm not in wanted: continue
             key=row.get("instrument_key")
