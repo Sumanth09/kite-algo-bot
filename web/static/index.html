@@ -3,13 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Kite Algo Bot — Dashboard</title>
+  <title>Upstox Algo Bot — Dashboard</title>
   <link rel="stylesheet" href="/static/styles.css" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
 </head>
 <body>
   <header>
-    <h1>⚡ Kite Algo Bot</h1>
+    <h1>⚡ Upstox Algo Bot</h1>
     <span class="badge" id="styleBadge">style: —</span>
     <span class="badge" id="sessionBadge"><span class="dot off"></span> idle</span>
     <div class="tabs">
@@ -60,13 +60,10 @@
           <div id="stratList"></div>
         </div>
         <div class="card">
-          <h3>Zerodha login (for live)</h3>
-          <p class="muted">Access tokens expire daily. Generate the login URL, log in, paste the <code>request_token</code> from the redirect, then exchange.</p>
-          <button class="secondary" id="btnAuthUrl">Get login URL</button>
+          <h3>Upstox connection (for live data)</h3>
+          <p class="muted">Connect securely through Upstox OAuth. The access token is exchanged and stored by this server; do not paste API secrets or access tokens into the dashboard.</p>
+          <button class="secondary" id="btnAuthUrl">Connect Upstox</button>
           <div id="authUrlBox" style="margin-top:8px"></div>
-          <label>request_token</label>
-          <input id="reqToken" placeholder="paste request_token" />
-          <button id="btnAuthToken" style="margin-top:10px">Exchange & save token</button>
           <div id="authMsg" class="muted" style="margin-top:8px"></div>
         </div>
       </div>
@@ -113,7 +110,7 @@
           <div><label>Data feed</label>
             <select id="sesData">
               <option value="sim">Simulated (offline)</option>
-              <option value="live">Live (Kite)</option>
+              <option value="live">Live (Upstox)</option>
             </select></div>
           <div><label>Execution</label>
             <select id="sesMode">
@@ -132,8 +129,8 @@
         </div>
         <p class="muted" id="modeHint" style="margin:10px 0 0"></p>
         <div class="row" style="margin-top:8px">
-          <button class="secondary" id="btnKiteTest">Test Kite connection</button>
-          <span id="kiteTestMsg" class="muted"></span>
+          <button class="secondary" id="btnUpstoxTest">Test Upstox connection</button>
+          <span id="upstoxTestMsg" class="muted"></span>
         </div>
         <div id="feedStatus" style="margin-top:8px"></div>
         <div class="progress" style="margin-top:12px"><div id="sesProgress"></div></div>
