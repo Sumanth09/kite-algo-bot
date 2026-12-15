@@ -120,16 +120,16 @@ def _cmd_live(args) -> int:
         return 2
 
     orch = LiveOrchestrator(cfg)
-    # prepare_live loads instruments (incl. mapped drivers), seeds Kite history,
-    # and wires the intelligence layer to the real feed.
+    # prepare_live loads Upstox instrument keys, seeds historical candles,
+    # and wires the intelligence layer to the live market feed.
     orch.prepare_live()
     orch.run()
     return 0
 
 
 def _cmd_auth(args) -> int:
-    from broker.auth_upstox import main as auth_main
-    return auth_main()
+    logger.error("Use the web dashboard → Setup → Connect Upstox to complete OAuth securely.")
+    return 2
 
 
 def _cmd_web(args) -> int:
