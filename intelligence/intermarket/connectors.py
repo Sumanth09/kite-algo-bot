@@ -6,8 +6,8 @@ backends:
 
   * ``FrameIntermarketSource`` — driven by in-memory frames the engine already
     has (backtest / paper replay). Zero external calls.
-  * ``KiteIntermarketSource``  — pulls quotes/history from Kite for the drivers
-    Kite actually serves (indices, some currency/commodity proxies). Best-effort;
+  * ``UpstoxIntermarketSource``  — pulls quotes/history from Upstox for the drivers
+    Upstox actually serves (indices, some currency/commodity proxies). Best-effort;
     missing drivers are simply skipped.
 """
 from __future__ import annotations
@@ -51,10 +51,10 @@ class FrameIntermarketSource(IntermarketSource):
         return out
 
 
-class KiteIntermarketSource(IntermarketSource):
-    """Best-effort live driver data from Kite for supported instruments.
+class UpstoxIntermarketSource(IntermarketSource):
+    """Best-effort live driver data from Upstox for supported instruments.
 
-    ``symbol_map`` maps our canonical driver names to Kite tradingsymbols, e.g.
+    ``symbol_map`` maps our canonical driver names to Upstox instrument keys, e.g.
     {"NIFTY 50": "NIFTY 50", "USDINR": "USDINR24JULFUT", ...}. Drivers with no
     mapping (or no data) are skipped — the analyzer degrades gracefully.
     """
