@@ -34,8 +34,19 @@
           <label>Capital (₹)</label>
           <input type="number" id="cfgCapital" />
 
-          <label>Universe (comma-separated symbols)</label>
-          <textarea id="cfgUniverse"></textarea>
+          <label>Trading universe</label>
+          <select id="cfgUniversePreset">
+            <option value="nifty500">NIFTY 500 (dynamic NSE constituents)</option>
+            <option value="nifty100">NIFTY 100 (dynamic NSE constituents)</option>
+            <option value="nifty50">NIFTY 50 (dynamic NSE constituents)</option>
+            <option value="nifty_next_50">NIFTY Next 50 (dynamic NSE constituents)</option>
+            <option value="custom">Custom symbols</option>
+          </select>
+          <p class="muted" id="universeStatus" style="margin:6px 0 10px">Loading current NSE constituents…</p>
+          <div id="customUniverseWrap" style="display:none">
+            <label>Custom symbols (comma-separated)</label>
+            <textarea id="cfgUniverse"></textarea>
+          </div>
         </div>
 
         <div class="card">
@@ -92,8 +103,8 @@
               <option value="60minute">1 hour</option><option value="day">Daily</option>
             </select></div>
         </div>
-        <label>Symbols (comma-separated; blank = current configured universe + indices)</label>
-        <input id="histSymbols" placeholder="RELIANCE, HDFCBANK, ICICIBANK, NIFTY 50..." />
+        <label>Symbols (comma-separated; blank = selected universe + indices; up to 500)</label>
+        <input id="histSymbols" placeholder="Leave blank to download the selected NIFTY universe" />
         <div class="row" style="margin-top:12px">
           <button id="btnHistoryDownload">Download & save history</button>
           <button class="secondary" id="btnHistoryRefresh">Refresh saved data</button>

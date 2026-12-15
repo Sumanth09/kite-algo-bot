@@ -32,7 +32,14 @@ async function loadConfig() {
   selectedStyle = c.style || "intraday";
   applyStyleToggle();
   $("cfgCapital").value = c.capital ?? 200000;
+  const preset = c.universe_preset || "custom";
+  $("cfgUniversePreset").value = preset;
   $("cfgUniverse").value = (c.universe || []).join(", ");
+  updateUniverseControl();
+  const us = c._universe_status || {};
+  $("universeStatus").textContent = preset === "custom"
+    ? `Custom universe · ${(c.universe || []).length} symbols`
+    : `${(c.universe || []).length} constituents · ${us.source || "NSE index feed"}${us.updated_at ? " · updated " + us.updated_at : ""}${us.warning ? " · NSE temporarily unavailable; using cached membership" : ""}`;
   $("cfgRiskPer").value = c.risk?.max_risk_per_trade_pct ?? 0.5;
   $("cfgDailyLoss").value = c.risk?.max_daily_loss_pct ?? 3;
   $("cfgMaxPos").value = c.risk?.max_open_positions ?? 4;
@@ -43,6 +50,13 @@ async function loadConfig() {
   renderStrategies(c._strategy_list || []);
   $("styleBadge").textContent = "style: " + selectedStyle;
 }
+
+function updateUniverseControl() {
+  const custom = $("cfgUniversePreset").value === "custom";
+  $("customUniverseWrap").style.display = custom ? "block" : "none";
+  if (custom) $("universeStatus").textContent = `Custom universe · ${$("cfgUniverse").value.split(",").map(s => s.trim()).filter(Boolean).length} symbols`;
+}
+$("cfgUniversePreset").onchange = updateUniverseControl;
 
 function applyStyleToggle() {
   const savedInterval = selectedStyle === "swing" ? "day" : "minute";
@@ -86,7 +100,8 @@ function collectPatch() {
   return {
     style: selectedStyle,
     capital: Number($("cfgCapital").value),
-    universe: $("cfgUniverse").value.split(",").map((s) => s.trim()).filter(Boolean),
+    universe_preset: $("cfgUniversePreset").value === "custom" ? "" : $("cfgUniversePreset").value,
+    universe: $("cfgUniversePreset").value === "custom" ? $("cfgUniverse").value.split(",").map((s) => s.trim()).filter(Boolean) : [],
     risk: {
       max_risk_per_trade_pct: Number($("cfgRiskPer").value),
       max_daily_loss_pct: Number($("cfgDailyLoss").value),

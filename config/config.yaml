@@ -15,18 +15,9 @@ capital: 200000            # deployable capital in INR
 bar_interval: minute        # Upstox historical interval: minute/3minute/5minute/...
 log_level: INFO
 
-# Tradable universe — favour liquid large-caps + index instruments.
-universe:
-  - RELIANCE
-  - HDFCBANK
-  - ICICIBANK
-  - INFY
-  - TCS
-  - SBIN
-  - AXISBANK
-  - KOTAKBANK
-  - LT
-  - BHARTIARTL
+# Dynamic NSE index membership (refreshed from NSE Indices; cached locally).
+universe_preset: nifty500
+universe: []
 
 index_symbols:
   - NIFTY 50

@@ -136,8 +136,14 @@ class BotService:
              "styles": _strategy_styles(k)}
             for k, v in strat.items()
         ]
-        from data.universe import preset_names
+        from data.universe import preset_names, resolve_universe, universe_status
         merged["_universe_presets"] = preset_names()
+        preset = merged.get("universe_preset") or ""
+        if preset:
+            merged["universe"] = resolve_universe(preset)
+            merged["_universe_status"] = universe_status(preset)
+        else:
+            merged["_universe_status"] = {"preset": "custom", "source": "manual", "count": len(merged.get("universe", []))}
         return merged
 
     def update_config(self, patch: Dict[str, Any]) -> Dict[str, Any]:
@@ -159,7 +165,7 @@ class BotService:
         cli = {"mode": mode}
         if self.overrides.get("style"):
             cli["style"] = self.overrides["style"]
-        if self.overrides.get("universe_preset"):
+        if "universe_preset" in self.overrides:
             cli["universe_preset"] = self.overrides["universe_preset"]
         cfg = load_config(self.config_path, cli_overrides=cli)
         self._apply_overrides(cfg)
@@ -206,8 +212,9 @@ class BotService:
         requested = list(dict.fromkeys(requested))
         if not requested:
             return {"ok": False, "error": "Select at least one symbol."}
-        if len(requested) > 100:
-            return {"ok": False, "error": "Download up to 100 symbols at a time."}
+        # 500 tradable constituents plus the configured index context symbols.
+        if len(requested) > 502:
+            return {"ok": False, "error": "Download up to 500 equity constituents plus index context symbols at a time."}
         token = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
         if not token:
             return {"ok": False, "error": "Upstox is not connected. Connect Upstox first."}
