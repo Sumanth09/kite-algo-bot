@@ -2,7 +2,7 @@
 
 Wraps the existing engine (config, backtester, orchestrator, intelligence) so the
 UI can: edit setup, run backtests, start/stop a paced paper session with live
-state, view decisions/trades/positions/events, and handle the Kite login flow.
+state, view decisions/trades/positions/events, and handle the Upstox OAuth flow.
 
 Design notes:
   * Config edits are held as in-memory *overrides* applied on top of the YAML
@@ -284,8 +284,8 @@ class BotService:
                       speed: float = 0.02) -> Dict[str, Any]:
         """Start a session.
 
-        ``data_feed``: "sim" (synthetic replay) or "live" (real Kite websocket).
-        ``mode``: "paper" (PaperBroker, no real orders) or "live" (KiteBroker).
+        ``data_feed``: "sim" (synthetic replay) or "live" (real Upstox market feed).
+        ``mode``: "paper" (PaperBroker, no real orders) or "live" (UpstoxBroker).
         Combinations:
           paper + sim   -> offline demo
           paper + live  -> real market data, simulated fills (safe live testing)
@@ -300,7 +300,7 @@ class BotService:
             if data_feed == "live":
                 return self._start_live_data(mode)
             if mode == "live":
-                return {"ok": False, "error": "Live orders require the live Kite data feed."}
+                return {"ok": False, "error": "Live orders require the Upstox live data feed."}
             self._stop_flag = False
             self._progress = 0.0
             self._session_thread = threading.Thread(
