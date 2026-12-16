@@ -15,6 +15,8 @@ function toast(msg) {
 
 let selectedStyle = "intraday";
 let btChart = null;
+let lastScannerRefresh = 0;
+let lastIntelRefresh = 0;
 
 // ---------- tabs ----------
 document.querySelectorAll(".tab").forEach((tab) => {
@@ -376,11 +378,24 @@ $("btnStart").onclick = async () => {
 };
 $("btnStop").onclick = async () => { await api("/api/session/stop", "POST"); toast("Stopping…"); };
 
+$("btnLoadTradeHistory").onclick = async () => {
+  const btn = $("btnLoadTradeHistory"); btn.disabled = true; btn.textContent = "Loading archive…";
+  try {
+    const rows = await api("/api/trades/history");
+    $("historicalTrades").innerHTML = tradeTable(rows);
+    $("tradeHistoryCount").textContent = ` · ${rows.length} DATAPATTNS trades retained`;
+    btn.textContent = "Refresh historical trades";
+  } catch (e) {
+    $("historicalTrades").innerHTML = `<tr><td class="muted">Could not load trade history.</td></tr>`;
+    btn.textContent = "Retry loading history";
+  } finally { btn.disabled = false; }
+};
+
 function tradeTable(trades) {
   if (!trades || !trades.length) return `<tr><td class="muted">No trades yet.</td></tr>`;
-  const head = `<tr><th>symbol</th><th>side</th><th>strat</th><th>qty</th><th>entry</th><th>exit</th><th>reason</th><th>net</th></tr>`;
+  const head = `<tr><th>date</th><th>symbol</th><th>side</th><th>strategy</th><th>shares</th><th>entry</th><th>exit</th><th>exit reason</th><th>net P&amp;L</th></tr>`;
   const rows = trades.slice().reverse().map((t) =>
-    `<tr><td>${t.symbol}</td><td><span class="pill ${t.side.toLowerCase()}">${t.side}</span></td>
+    `<tr><td>${t.trade_date || (t.exit_time || "").slice(0, 10)}</td><td>${t.symbol}</td><td><span class="pill ${(t.side || "").toLowerCase()}">${t.side}</span></td>
       <td>${t.strategy}</td><td>${t.qty}</td><td>${fmt(t.entry, 2)}</td><td>${fmt(t.exit, 2)}</td>
       <td class="muted">${t.exit_reason}</td><td class="${cls(t.net_pnl)}">${fmt(t.net_pnl, 0)}</td></tr>`).join("");
   return head + rows;
@@ -390,26 +405,65 @@ async function pollStatus() {
   try {
     const s = await api("/api/status");
     const active = s.session && s.session.active;
-    $("sessionBadge").innerHTML = `<span class="dot ${active ? "on" : "off"}"></span> ${active ? (s.session.mode + " · " + (s.session.style || "")) : "idle"}`;
+    const starting = !!(s.session && (s.session.starting || s.session.status === "starting"));
+    const failed = s.session && s.session.status === "failed";
+    const sessionState = active ? "Running" : starting ? "Starting" : failed ? "Failed" : "Stopped";
+    $("sessionBadge").innerHTML = `<span class="dot ${active ? "on" : "off"}"></span> ${sessionState}${active ? (" · " + (s.session.mode || "paper") + " · " + (s.session.style || "")) : ""}`;
     const scheduler = s.scheduler || {};
     const schedulerParts = [
       scheduler.enabled ? `Enabled · ${scheduler.start_time || "09:10"} IST` : "Disabled",
       `Mode: ${scheduler.mode || "paper"}`,
       `Scheduler: ${scheduler.running ? "running" : "not running"}`,
       scheduler.last_started_date ? `Last started: ${scheduler.last_started_date}` : "Not started today",
+      `Daily engine runs: ${s.daily_session_count ?? 0}`,
     ];
     if (scheduler.last_error) schedulerParts.push(`Waiting/retry: ${scheduler.last_error}`);
+    const sp = s.session_progress || {};
+    if (starting || active || failed) schedulerParts.push(`${sessionState}: ${sp.stage || s.session.status || ""}${sp.detail ? " — " + sp.detail : ""}${sp.total ? " (" + (sp.processed || 0) + "/" + sp.total + ")" : ""}`);
     $("schedulerStatus").textContent = schedulerParts.join(" · ");
-    $("btnStop").disabled = !active;
-    $("btnStart").disabled = !!active;
-    $("sesProgress").style.width = Math.round((s.progress || 0) * 100) + "%";
+    $("btnStop").disabled = !(active || starting);
+    $("btnStart").disabled = !!(active || starting);
+    const pct = Math.max(0, Math.min(100, Number(sp.percent ?? (active ? 100 : 0))));
+    $("sesProgress").style.width = pct + "%";
+    const progressDetail = sp.detail || sp.stage || (active ? "Paper session running" : "Waiting for session");
+    const countDetail = sp.total ? " · " + (sp.processed || 0) + "/" + sp.total : "";
+    const updatedDetail = sp.updated_at ? " · Updated " + sp.updated_at.replace("T", " ") : "";
+    $("sesProgressText").textContent = sessionState + " · Overall startup " + pct + "% · " + (sp.stage || "Idle") + " — " + progressDetail + countDetail + updatedDetail;
 
     $("killBox").innerHTML = s.kill_switch
       ? `<span class="pill block">KILL SWITCH: ${s.kill_switch}</span>` : "";
 
     const d = s.data;
+    const rd = s.runtime_diagnostics || {};
+    const sd = s.strategy_diagnostics || {};
+    const scanParts = [
+      `Completed candles received: ${rd.bars_received ?? 0}`,
+      `Symbols evaluated: ${rd.symbols_evaluated ?? 0}`,
+      `Time blocked: ${rd.time_blocked ?? 0}`,
+      `Already positioned: ${rd.position_blocked ?? 0}`,
+      `Last candle: ${rd.last_bar_at || "not yet"}`,
+      `Last symbol: ${rd.last_symbol || "—"}`,
+      `Live-priced symbols: ${d?.symbols_with_prices ?? 0}/${d?.registered_symbols ?? 0}`,
+      `Live ticks ingested: ${d?.live_ticks_received ?? 0}`,
+      `Last quote batch rows: ${d?.last_poll_rows ?? 0}`,
+      `Unmapped quote rows: ${d?.unmapped_quote_rows ?? 0}`,
+      `Last live tick: ${d?.last_live_tick_at || "not yet"} ${d?.last_live_tick_symbol || ""}`,
+      `Timeframe: ${d?.bar_interval || "—"}`,
+    ];
+    $("scanSummary").textContent = scanParts.join(" · ");
+    if (Date.now() - lastScannerRefresh > 10000) {
+      lastScannerRefresh = Date.now();
+      api("/api/scanner").then((rows) => renderScanner(rows, rd)).catch(() => {});
+    }
+    if (Date.now() - lastIntelRefresh > 15000) {
+      lastIntelRefresh = Date.now();
+      api("/api/intelligence").then(renderIntelligence).catch(() => {});
+    }
+    const stratRows = Object.entries(sd).map(([name, v]) =>
+      `<tr><td>${name}</td><td>${v.bars_checked ?? 0}</td><td>${v.no_signal ?? 0}</td><td>${v.signals_generated ?? 0}</td><td>${v.signals_allowed ?? 0}</td><td>${v.signals_blocked ?? 0}</td><td>${v.risk_rejections ?? 0}</td><td>${v.entries_filled ?? 0}</td><td>${v.errors ?? 0}</td></tr>`).join("");
+    $("liveStrategyDiagnostics").innerHTML = `<tr><th>Strategy</th><th>Bars checked</th><th>No signal</th><th>Signals</th><th>Allowed</th><th>Blocked</th><th>Risk rejected</th><th>Fills</th><th>Errors</th></tr>${stratRows || `<tr><td colspan="9" class="muted">No strategy diagnostics available.</td></tr>`}`;
     if (d && d.data_feed === "live") {
-      const conn = d.ws_connected ? `<span class="pos">● websocket connected</span>` : `<span class="neg">● websocket down</span>`;
+      const conn = d.ws_connected ? `<span class="pos">● live quote polling connected</span>` : `<span class="neg">● live quote polling disconnected</span>`;
       const chips = Object.entries(d.ltps || {}).map(([k, v]) => `${k} ${fmt(v, 2)}`).join(" · ");
       $("feedStatus").innerHTML = `${conn} &nbsp; <span class="muted">${chips}</span>`;
     } else if (active) {
@@ -427,7 +481,7 @@ async function pollStatus() {
 
     const pos = s.positions || [];
     $("livePositions").innerHTML = pos.length
-      ? `<tr><th>sym</th><th>side</th><th>qty</th><th>entry</th><th>px</th><th>stop</th><th>target</th><th>uPnL</th></tr>` +
+      ? `<tr><th>Stock</th><th>Buy / Sell</th><th>Shares</th><th>Entry price</th><th>Current price</th><th>Stop-loss price</th><th>Target price</th><th>Current profit / loss</th></tr>` +
         pos.map((p) => `<tr><td>${p.symbol}</td><td><span class="pill ${p.side.toLowerCase()}">${p.side}</span></td>
           <td>${p.qty}</td><td>${fmt(p.entry, 2)}</td><td>${fmt(p.price, 2)}</td><td>${fmt(p.stop, 2)}</td>
           <td>${fmt(p.target, 2)}</td><td class="${cls(p.unrealized)}">${fmt(p.unrealized, 0)}</td></tr>`).join("")
@@ -440,6 +494,60 @@ async function pollStatus() {
     }
   } catch (e) { /* ignore transient */ }
   setTimeout(pollStatus, 1500);
+}
+
+function renderIntelligence(data) {
+  if (!data) return;
+  const blocked = Number(data.time_blocked || 0);
+  const evals = Number(data.evaluated_symbols || 0);
+  const decisionCount = Number(data.decision_evaluations || 0);
+  const ready = (data.opportunities || []).length;
+  const tiles = [
+    ["Stocks priced", fmt(data.feed?.priced_symbols) + "/" + fmt(data.feed?.registered_symbols), "blue"],
+    ["Bars processed", fmt(evals), "purple"],
+    ["Time-window blocked", fmt(blocked), "amber"],
+    ["Trade-ready now", fmt(ready), ready ? "green" : "slate"]
+  ];
+  $("intelMetrics").innerHTML = tiles.map(([label, value, color]) =>
+    '<div class="intel-tile ' + color + '"><strong>' + value + '</strong><span>' + label + '</span></div>').join("");
+  const note = data.time_window_closed
+    ? "Entry window closed: market data can continue updating, but fresh entries are disabled."
+    : decisionCount
+      ? fmt(decisionCount) + " logged strategy decisions are available for analysis."
+      : "No strategy decision records in this session yet; this is different from having no live prices.";
+  $("intelOpportunities").innerHTML = (data.opportunities || []).length
+    ? '<tr><th>Stock</th><th>Signal</th><th>Strategy</th><th>Score</th></tr>' +
+      data.opportunities.map(r => '<tr><td><b>' + safeCell(r.symbol) + '</b></td><td><span class="pill ' + String(r.signal).toLowerCase() + '">' + safeCell(r.signal) + '</span></td><td>' + safeCell(r.strategy) + '</td><td>' + fmt(r.score,1) + '</td></tr>').join("")
+    : '<tr><td class="muted">' + safeCell(note) + '</td></tr>';
+  const strategies = data.strategies || [];
+  $("intelStrategies").innerHTML = '<tr><th>Strategy</th><th>Evaluated</th><th>Trades</th><th>Win %</th><th>Net P&amp;L</th><th>PF</th></tr>' +
+    (strategies.length ? strategies.map(s => '<tr><td><b>' + safeCell(s.strategy) + '</b></td><td>' + fmt(s.evaluated) + '</td><td>' + fmt(s.trades) + '</td><td>' + (s.win_rate == null ? "—" : fmt(s.win_rate,1)+"%") + '</td><td class="' + cls(s.net_pnl) + '">' + fmt(s.net_pnl,0) + '</td><td>' + (s.profit_factor == null ? "—" : s.profit_factor) + '</td></tr>').join("") : '<tr><td colspan="6" class="muted">No strategy records yet.</td></tr>');
+  const feed = data.feed || {};
+  $("intelFeed").textContent = "Upstox " + (feed.connected ? "connected" : "disconnected") + " · " + fmt(feed.ticks) + " ticks · Last tick " + (feed.last_tick_at || "not yet") + (feed.last_tick_symbol ? " (" + feed.last_tick_symbol + ")" : "") + " · Unmapped quotes " + fmt(feed.unmapped_rows) + " · " + fmt(data.closed_trades) + " closed trades today · Net P&L ₹" + fmt(data.net_pnl,0);
+}
+function safeCell(value) {
+  return String(value ?? "—").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+function renderScanner(rows, diagnostics = {}) {
+  if (!Array.isArray(rows)) return;
+  const timeBlocked = Number(diagnostics.time_blocked || 0) > 0;
+  const viewRows = rows.map((r) => r.status === "WAITING" && timeBlocked
+    ? { ...r, status: "TIME BLOCKED", reason: "Stock evaluated; entry window is closed, so new trades are disabled now." }
+    : r);
+  const ready = viewRows.filter((r) => r.status === "BUY READY").length;
+  const blocked = viewRows.filter((r) => r.status === "BLOCKED").length;
+  const timeClosed = viewRows.filter((r) => r.status === "TIME BLOCKED").length;
+  const priced = viewRows.filter((r) => r.price != null).length;
+  $("scannerSummary").textContent = `${viewRows.length} stocks in configured universe · ${priced} with live prices · ${ready} BUY-ready · ${blocked} rejected by filters · ${timeClosed} evaluated outside entry window. Updates every 10 seconds.`;
+  const head = `<tr><th>Stock</th><th>Live price</th><th>Signal</th><th>Status</th><th>Strategy</th><th>Score</th><th>Why / rejection reason</th></tr>`;
+  const ordered = viewRows.slice().sort((a, b) => (a.status === "BUY READY" ? -1 : b.status === "BUY READY" ? 1 : (b.score ?? -1) - (a.score ?? -1)));
+  const body = ordered.map((r) => {
+    const statusClass = r.status === "BUY READY" ? "pos" : (r.status === "BLOCKED" || r.status === "TIME BLOCKED") ? "neg" : "muted";
+    const safe = (v) => String(v ?? "—").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;", "'":"&#39;"}[c]));
+    return `<tr><td>${safe(r.symbol)}</td><td>${fmt(r.price, 2)}</td><td>${safe(r.signal)}</td><td class="${statusClass}">${safe(r.status)}</td><td>${safe(r.strategy)}</td><td>${fmt(r.score, 1)}</td><td class="muted">${safe(r.reason)}</td></tr>`;
+  }).join("");
+  $("liveScanner").innerHTML = head + (body || `<tr><td colspan="7" class="muted">No scanner results yet.</td></tr>`);
 }
 
 function renderDecisions(dec) {
@@ -456,8 +564,28 @@ function renderDecisions(dec) {
   $("liveDecisions").innerHTML = head + rows;
 }
 
+
+async function pollIntelligent() {
+  try {
+    const s = await api("/api/intelligent/status");
+    const tiles = [["Virtual equity", "₹" + fmt(s.equity,0)],["Net realized", "₹" + fmt(s.realized_pnl,0)],["Open P&L", "₹" + fmt(s.unrealized_pnl,0)],["Closed trades", fmt(s.closed_trades)]];
+    $("intelligentMetrics").innerHTML = tiles.map(([l,v]) => '<div class="intel-tile blue"><strong>' + safeCell(v) + '</strong><span>' + l + '</span></div>').join("");
+    $("intelligentStatus").textContent = (s.feed_attached ? "Shared Upstox candle feed attached" : "Waiting for primary paper engine's live feed") + " · " + s.status + " · " + (s.execution_guard || "paper-only") + " · Risk/trade " + fmt(s.risk_per_trade_pct,2) + "% · Max positions " + fmt(s.max_positions) + " · Win rate " + (s.win_rate == null ? "—" : fmt(s.win_rate,1)+"%") + " · Profit factor " + (s.profit_factor == null ? "—" : s.profit_factor);
+    const pos=s.positions||[];
+    $("intelligentPositions").innerHTML=pos.length?'<tr><th>Stock</th><th>Qty</th><th>Entry</th><th>LTP</th><th>Stop</th><th>Target</th><th>Strategy</th></tr>'+pos.map(p=>'<tr><td>'+safeCell(p.symbol)+'</td><td>'+fmt(p.qty)+'</td><td>'+fmt(p.entry,2)+'</td><td>'+fmt(p.last_price,2)+'</td><td>'+fmt(p.stop,2)+'</td><td>'+fmt(p.target,2)+'</td><td>'+safeCell(p.strategy)+'</td></tr>').join(""):'<tr><td class="muted">No open intelligent-engine positions.</td></tr>';
+    const cand=s.candidates||[];
+    $("intelligentCandidates").innerHTML=cand.length?'<tr><th>Stock</th><th>Price</th><th>Score</th><th>Setup</th><th>Time</th></tr>'+cand.map(p=>'<tr><td>'+safeCell(p.symbol)+'</td><td>'+fmt(p.price,2)+'</td><td>'+fmt(p.score,1)+'</td><td>'+safeCell(p.strategy)+'</td><td>'+safeCell(p.timestamp||"—")+'</td></tr>').join(""):'<tr><td class="muted">No qualifying setups yet. Waiting for completed candles.</td></tr>';
+    const trades=s.trades||[];
+    $("intelligentTrades").innerHTML=trades.length?'<tr><th>Closed</th><th>Stock</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Net P&amp;L</th><th>Setup</th><th>Reason</th></tr>'+trades.slice().reverse().map(t=>'<tr><td>'+safeCell(t.closed_at)+'</td><td>'+safeCell(t.symbol)+'</td><td>'+fmt(t.qty)+'</td><td>'+fmt(t.entry,2)+'</td><td>'+fmt(t.exit,2)+'</td><td class="'+cls(t.net_pnl)+'">₹'+fmt(t.net_pnl,2)+'</td><td>'+safeCell(t.strategy)+'</td><td>'+safeCell(t.exit_reason)+'</td></tr>').join(""):'<tr><td class="muted">No closed trades yet.</td></tr>';
+    const primary=await api("/api/status");
+    $("intelligentComparison").textContent="Primary engine: "+(primary.session?.status||"unknown")+" · Primary realized P&L today ₹"+fmt(primary.daily_realized_pnl,2)+" · Intelligent cumulative realized P&L ₹"+fmt(s.realized_pnl,2)+" · Intelligent open positions "+pos.length+". Compare matching dates and starting capital; primary figure is daily while intelligent figure is cumulative.";
+  } catch(e) { $("intelligentStatus").textContent="Unable to refresh intelligent engine: "+(e.message||e); }
+}
+
 loadConfig();
 initHistoryDates();
+pollIntelligent();
+setInterval(pollIntelligent, 5000);
 refreshHistoryStatus();
 refreshUpstoxConnection();
 updateModeHint();
