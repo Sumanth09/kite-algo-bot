@@ -42,7 +42,7 @@ class HistoryDownloadReq(BaseModel):
 
 class SessionReq(BaseModel):
     mode: str = "paper"
-    data_feed: str = "sim"          # "sim" | "live"
+    data_feed: str = "live"         # "sim" | "live"; paper mode uses live quotes by default
     style: Optional[str] = None
     days: int = 30
     speed: float = 0.02
@@ -123,13 +123,34 @@ def create_app(service: BotService) -> FastAPI:
     def trades():
         return service.trades()
 
+    @app.get("/api/trades/history")
+    def trade_history():
+        return service.trade_history()
+
     @app.get("/api/decisions")
     def decisions(limit: int = 60):
         return service.decisions(limit)
 
+    @app.get("/api/scanner")
+    def scanner():
+        return service.live_scanner()
+
+    @app.get("/api/intelligence")
+    def intelligence():
+        return service.intelligence()
+
     @app.get("/api/events")
     def events(limit: int = 100):
         return service.events(limit)
+
+    # ---- independent intelligent paper engine ----
+    @app.get("/api/intelligent/status")
+    def intelligent_status():
+        return service.intelligent_status()
+
+    @app.get("/api/intelligent/trades")
+    def intelligent_trades():
+        return service.intelligent_trades()
 
     # ---- Upstox OAuth ----
     @app.get("/api/auth/url")
