@@ -16,6 +16,7 @@
       <div class="tab active" data-view="setup">Setup</div>
       <div class="tab" data-view="backtest">Backtest</div>
       <div class="tab" data-view="live">Paper Trading</div>
+      <div class="tab" data-view="intelligent">Intelligent Engine</div>
     </div>
   </header>
 
@@ -181,8 +182,8 @@
         <div class="row">
           <div><label>Data feed</label>
             <select id="sesData">
+              <option value="live" selected>Live (Upstox)</option>
               <option value="sim">Simulated (offline)</option>
-              <option value="live">Live (Upstox)</option>
             </select></div>
           <div><label>Execution</label>
             <select id="sesMode">
@@ -205,10 +206,29 @@
         </div>
         <div id="feedStatus" style="margin-top:8px"></div>
         <div class="progress" style="margin-top:12px"><div id="sesProgress"></div></div>
+        <div id="sesProgressText" class="muted" aria-live="polite" style="margin-top:8px;font-size:13px">Session progress: waiting for status…</div>
         <div id="killBox" style="margin-top:8px"></div>
       </div>
 
       <div class="grid cols-4" style="margin-top:16px" id="liveMetrics"></div>
+
+      <div class="card intelligence-card" style="margin-top:16px">
+        <div class="section-heading"><div><h3>Trading intelligence</h3><p class="muted">What the engine scanned, evaluated, rejected, and traded.</p></div><span class="live-tag">PAPER ONLY</span></div>
+        <div class="grid cols-4 intel-metrics" id="intelMetrics"><div class="intel-tile"><span>Loading intelligence…</span></div></div>
+        <div class="grid cols-2" style="margin-top:14px">
+          <div><h3>Top trade-ready opportunities</h3><div class="scroll"><table id="intelOpportunities"><tr><td class="muted">Waiting for strategy signals…</td></tr></table></div></div>
+          <div><h3>Strategy performance · today</h3><div class="scroll"><table id="intelStrategies"><tr><td class="muted">Calculating strategy results…</td></tr></table></div></div>
+        </div>
+        <p class="muted" id="intelFeed" style="margin:12px 0 0">Checking live feed health…</p>
+      </div>
+
+      <div class="card" style="margin-top:16px"><h3>Live strategy scan diagnostics</h3>
+        <p class="muted" id="scanSummary">Waiting for completed market candles…</p>
+        <div class="scroll"><table id="liveStrategyDiagnostics"></table></div></div>
+
+      <div class="card" style="margin-top:16px"><h3>Live stock scanner — full universe</h3>
+        <p class="muted" id="scannerSummary">Waiting for scanner evaluations…</p>
+        <div class="scroll" style="max-height:520px"><table id="liveScanner"><tr><td class="muted">Waiting for stock evaluations…</td></tr></table></div></div>
 
       <div class="grid cols-2" style="margin-top:16px">
         <div class="card"><h3>Open positions</h3><div class="scroll"><table id="livePositions"></table></div></div>
@@ -218,10 +238,31 @@
 
       <div class="card" style="margin-top:16px"><h3>Closed trades</h3>
         <div class="scroll"><table id="liveTrades"></table></div></div>
+
+      <div class="card" style="margin-top:16px"><h3>Historical trade archive</h3>
+        <p class="muted">Showing DATAPATTNS historical trades only. Other symbols are excluded from this archive view; original execution journals remain preserved for audit and do not affect current P&amp;L or trading decisions.</p>
+        <button id="btnLoadTradeHistory" type="button">Show DATAPATTNS history</button>
+        <span class="muted" id="tradeHistoryCount"></span>
+        <div class="scroll" style="margin-top:10px"><table id="historicalTrades"><tr><td class="muted">Click the button to load the archive.</td></tr></table></div></div>
+    </section>
+
+    <!-- Independent intelligent paper engine -->
+    <section class="view" id="view-intelligent">
+      <div class="card intelligence-card">
+        <div class="section-heading"><div><h3>Intelligent Paper Engine</h3><p class="muted">Independent NIFTY 500 multi-factor paper book. Shares live candles; separate capital, positions and persistent trade journal.</p></div><span class="live-tag">PAPER ONLY · NO REAL ORDERS</span></div>
+        <div class="grid cols-4" id="intelligentMetrics"><div class="intel-tile slate"><strong>—</strong><span>Waiting for live feed</span></div></div>
+        <p class="muted" id="intelligentStatus" style="margin-top:12px">Waiting for the primary live market-data session to attach.</p>
+      </div>
+      <div class="grid cols-2" style="margin-top:16px">
+        <div class="card"><h3>Independent open positions</h3><div class="scroll"><table id="intelligentPositions"><tr><td class="muted">No positions.</td></tr></table></div></div>
+        <div class="card"><h3>Highest-ranked setups</h3><div class="scroll"><table id="intelligentCandidates"><tr><td class="muted">Waiting for completed candles.</td></tr></table></div></div>
+      </div>
+      <div class="card" style="margin-top:16px"><h3>Intelligent engine trade history</h3><div class="scroll"><table id="intelligentTrades"><tr><td class="muted">No closed trades yet.</td></tr></table></div></div>
+      <div class="card" style="margin-top:16px"><h3>Performance comparison</h3><p class="muted">Compare the independent books over matching dates and capital. Primary engine figures remain in the Paper Trading tab; this panel shows the intelligent engine's separately persisted results.</p><div id="intelligentComparison" class="muted">Waiting for both engine snapshots.</div></div>
     </section>
   </main>
 
   <div class="toast" id="toast" style="display:none"></div>
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=20261216-startup-progress1"></script>
 </body>
 </html>
