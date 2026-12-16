@@ -51,29 +51,43 @@ class HistoricalDataStore:
 
     def save_frame(self, symbol: str, interval: str, frame: pd.DataFrame,
                    source: str = "upstox") -> int:
-        if frame is None or frame.empty:
-            return 0
-        df = frame.copy()
-        df.index = pd.to_datetime(df.index)
-        missing = [c for c in _COLUMNS if c not in df.columns]
-        if missing:
-            raise ValueError(f"{symbol}: missing OHLCV columns: {', '.join(missing)}")
-        rows = []
-        for ts, row in df[_COLUMNS].iterrows():
-            stamp = pd.Timestamp(ts)
-            if stamp.tzinfo is not None:
-                stamp = stamp.tz_convert("Asia/Kolkata").tz_localize(None)
-            rows.append((symbol, interval, stamp.isoformat(sep=" "), *[float(row[c]) for c in _COLUMNS], source))
+        return self.save_frames({symbol: frame}, interval, source)
+
+    def save_frames(self, frames: Dict[str, pd.DataFrame], interval: str,
+                    source: str = "upstox", progress_callback=None) -> int:
+        """Persist many symbol frames in one SQLite transaction."""
         sql = """INSERT INTO candles
             (symbol, interval, timestamp, open, high, low, close, volume, source)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(symbol, interval, timestamp) DO UPDATE SET
               open=excluded.open, high=excluded.high, low=excluded.low,
               close=excluded.close, volume=excluded.volume, source=excluded.source"""
+        items = list(frames.items())
+        total = len(items)
+        saved = 0
         with self._lock, closing(self._connect()) as con:
-            con.executemany(sql, rows)
+            for index, (symbol, frame) in enumerate(items, start=1):
+                if frame is not None and not frame.empty:
+                    missing = [c for c in _COLUMNS if c not in frame.columns]
+                    if missing:
+                        raise ValueError(f"{symbol}: missing OHLCV columns: {', '.join(missing)}")
+                    df = frame[_COLUMNS]
+                    rows = []
+                    for row in df.itertuples():
+                        stamp = pd.Timestamp(row.Index)
+                        if stamp.tzinfo is not None:
+                            stamp = stamp.tz_convert("Asia/Kolkata").tz_localize(None)
+                        rows.append((symbol, interval, stamp.isoformat(sep=" "),
+                                     float(row.open), float(row.high), float(row.low),
+                                     float(row.close), float(row.volume), source))
+                    if rows:
+                        con.executemany(sql, rows)
+                        saved += len(rows)
+                if progress_callback:
+                    progress_callback(index, total, symbol,
+                                      len(frame) if frame is not None else 0)
             con.commit()
-        return len(rows)
+        return saved
 
     def load(self, symbol: str, interval: str,
              start: Optional[datetime] = None,
