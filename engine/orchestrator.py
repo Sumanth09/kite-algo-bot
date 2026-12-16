@@ -66,6 +66,10 @@ class LiveOrchestrator:
         # Independent of the execution broker, so paper-on-live-data is possible.
         self.data_feed: str = "live" if cfg.mode is Mode.LIVE else "replay"
         self._data_client = None
+        # Quote polling is asynchronous. Allow a startup grace period and use
+        # poll freshness rather than the legacy websocket-connected flag.
+        self._live_feed_started_at = time.monotonic()
+        self._live_feed_stale_seconds = 120.0
 
         self.broker: BrokerBase = self._build_broker()
         self.md = MarketDataEngine(cfg.bar_interval, self.instruments)
@@ -125,20 +129,27 @@ class LiveOrchestrator:
     def prepare(self, history: Optional[Dict[str, pd.DataFrame]] = None,
                 index_history: Optional[Dict[str, pd.DataFrame]] = None,
                 driver_history: Optional[Dict[str, pd.DataFrame]] = None,
-                events: Optional[List] = None) -> None:
+                events: Optional[List] = None,
+                progress_callback=None) -> None:
         """Load instruments, seed history, register symbols, build intelligence."""
+        report = progress_callback or (lambda *args, **kwargs: None)
         symbols = self.cfg.universe + self.cfg.index_symbols
         driver_history = driver_history or {}
-        # Non-index driver symbols we also want live bars for (e.g. USDINR).
         extra_drivers = [d for d in driver_history if d not in symbols]
-        # Live instrument tokens are loaded in prepare_live(); here we only
-        # provide the offline fallback so paper/backtest work without Upstox.
         if not self.instruments.symbols():
             self.instruments.load_defaults(symbols + extra_drivers)
 
+        report("Registering market-data symbols", 98, 0, len(symbols) + len(extra_drivers),
+               "Preparing candle aggregators and mapping instrument tokens")
         self.md.register_symbols(symbols + extra_drivers)
         history = history or {}
-        for sym, df in {**history, **driver_history}.items():
+        seed_items = list({**history, **(index_history or {}), **driver_history}.items())
+        seed_total = len(seed_items)
+        for index, (sym, df) in enumerate(seed_items, start=1):
+            report(f"Seeding historical candles: {sym}",
+                   98 + min(1, int(index / max(1, seed_total) * 1)),
+                   index, seed_total,
+                   f"Loading cached candles for {sym} ({index}/{seed_total}); {len(df)} rows")
             self.md.seed_history(sym, df)
             if not df.empty:
                 daily = df["close"].groupby(df.index.normalize()).last()
@@ -147,21 +158,23 @@ class LiveOrchestrator:
         self._index_history = index_history or {}
         self._driver_symbols = list(self.cfg.index_symbols) + extra_drivers
 
-        # ---- Intelligence layer ----
+        report("Building market intelligence", 99, 0, 3,
+               "Creating event, intermarket and market-context engines")
         seed_frames = {**(index_history or {}), **driver_history}
         self._driver_source = FrameIntermarketSource(seed_frames)
         bundle = build_intelligence(
             self.cfg, intermarket_source=self._driver_source, preload_events=events,
             persist_events=True,
         )
+        report("Attaching strategy intelligence", 99, 2, 3,
+               "Connecting scoring, risk and context components to the strategy pipeline")
         self.pipeline.attach_intelligence(bundle)
         self._event_intel = bundle.event_intel
 
-        # The pipeline drives off completed bars.
+        report("Finalizing market-data callbacks", 99, 3, 3,
+               "Registering completed-candle, driver-update and paper-fill handlers")
         self.md.on_bar(self._handle_bar)
-        # Keep the intermarket source fresh as driver bars complete.
         self.md.on_bar(self._update_driver_source)
-        # Feed the paper broker with live ticks so its fills track the market.
         if isinstance(self.broker, PaperBroker):
             self.md.on_tick(self.broker.on_price)
 
@@ -179,6 +192,8 @@ class LiveOrchestrator:
         self.data_feed = "live"
         dc = self.data_client()
         symbols = self.cfg.universe + self.cfg.index_symbols
+        progress = getattr(self, "progress_callback", lambda *args, **kwargs: None)
+        progress("Loading Upstox instruments", 5, 0, len(symbols), "Resolving NSE instrument keys for the configured universe")
         self.instruments.load_from_upstox(symbols)
         resolved_drivers = self.instruments.load_drivers_from_upstox(self.cfg.intermarket.upstox_symbol_map)
 
@@ -188,20 +203,42 @@ class LiveOrchestrator:
         span = 400 if not self.cfg.intraday else lookback_days
         start = now - timedelta(days=span)
         interval = self.cfg.bar_interval
-        history = load_universe(hist, self.cfg.universe, start, now, interval)
-        index_history = load_universe(hist, self.cfg.index_symbols, start, now, interval)
-        driver_history = load_universe(hist, resolved_drivers, start, now, interval)
+        def load_group(group_name, names, base_percent, span_percent):
+            result = {}
+            total = len(names)
+            for index, symbol in enumerate(names, start=1):
+                progress(f"Loading {group_name}: {symbol}", base_percent + int(span_percent * index / max(1, total)), index, total, f"Fetching historical candles for {symbol} ({index}/{total})")
+                result[symbol] = hist.load(symbol, start, now, interval)
+            return result
+        history = load_group("universe history", self.cfg.universe, 8, 72)
+        index_history = load_group("index history", self.cfg.index_symbols, 82, 8)
+        driver_history = load_group("market-driver history", resolved_drivers, 91, 5)
 
         # Keep every real Upstox candle fetched for indicator warm-up so it can
         # also be reused by later historical backtests without another API call.
         from data.history_store import HistoricalDataStore
         history_store = HistoricalDataStore()
-        for frame_group in (history, index_history, driver_history):
-            for symbol, frame in frame_group.items():
-                history_store.save_frame(symbol, interval, frame, "upstox")
+        frames_to_save = {**history, **index_history, **driver_history}
+        save_total = len(frames_to_save)
+        progress("Saving historical data", 91, 0, save_total,
+                 f"Writing {save_total} symbol datasets to the reusable SQLite cache")
+        def report_saved(index, total, symbol, candles):
+            # `percent` is overall startup progress; also expose this stage's
+            # own completion so the UI never compares 91% with 8/502 ambiguously.
+            pct = 91 + int(5 * index / max(1, total))
+            stage_pct = int(100 * index / max(1, total))
+            progress(f"Saving historical data: {symbol}", pct, index, total,
+                     f"Saved {symbol}: {candles} candles · Save stage {stage_pct}% ({index}/{total} symbols)")
+        saved_candles = history_store.save_frames(
+            frames_to_save, interval, "upstox", progress_callback=report_saved
+        )
+        logger.info("Historical cache updated: %d candles across %d symbols.",
+                    saved_candles, save_total)
 
-        self.prepare(history=history, index_history=index_history,
-                     driver_history=driver_history, events=None) 
+        progress("Building strategy pipeline", 97, 0, 1,
+                 "Preparing indicators, risk controls and market intelligence")
+        self.prepare(history=history, index_history=index_history, driver_history=driver_history,
+                     events=None, progress_callback=progress)
         summary = {
             "instruments": len(self.instruments.symbols()),
             "universe": len(history), "indices": len(index_history),
@@ -233,6 +270,28 @@ class LiveOrchestrator:
             logger.warning("event refresh failed: %s", exc)
 
     # ------------------------------------------------------------------
+    def _live_feed_healthy(self) -> bool:
+        """Treat live quote polling as healthy while its last cycle is fresh.
+
+        `md.connected` is a legacy websocket flag and can briefly flap when one
+        REST polling cycle fails. A single missed cycle must not liquidate paper
+        positions or permanently halt the session.
+        """
+        if self.data_feed != "live":
+            return True
+        last_poll = getattr(self.md, "last_poll_at", None)
+        if not last_poll:
+            return time.monotonic() - self._live_feed_started_at <= self._live_feed_stale_seconds
+        try:
+            from zoneinfo import ZoneInfo
+            stamp = datetime.fromisoformat(str(last_poll))
+            now = datetime.now(ZoneInfo("Asia/Kolkata")).replace(tzinfo=None)
+            age = (now - stamp).total_seconds()
+            return -5.0 <= age <= self._live_feed_stale_seconds
+        except (TypeError, ValueError):
+            return False
+
+    # ------------------------------------------------------------------
     def _handle_bar(self, symbol: str, bar: dict) -> None:
         with self._lock:
             now = bar["timestamp"] if isinstance(bar["timestamp"], datetime) else datetime.now()
@@ -249,11 +308,10 @@ class LiveOrchestrator:
                 prev_close=self._prev_close.get(symbol),
             )
             margin = self.broker.available_margin()
-            # On a live feed, a dropped websocket flips the API kill switch;
-            # on replay there is no socket so connectivity is implicit.
-            healthy = self.broker.healthy() and (
-                self.md.connected or self.data_feed != "live"
-            )
+            # Paper execution broker health is independent of the live data
+            # connection. Validate the REST quote poller's freshness instead
+            # of the obsolete websocket flag.
+            healthy = self.broker.healthy() and self._live_feed_healthy()
             self.pipeline.on_bar(symbol, ctx, margin, api_healthy=healthy)
 
     # ------------------------------------------------------------------
@@ -272,6 +330,7 @@ class LiveOrchestrator:
         # Start the real websocket whenever the data feed is live — this is what
         # makes 'paper on live data' (PaperBroker + real ticks) work.
         if self.data_feed == "live":
+            self._live_feed_started_at = time.monotonic()
             self.md.start_live(self.cfg.upstox_access_token)
 
         try:
@@ -289,7 +348,10 @@ class LiveOrchestrator:
             self._maybe_refresh_events()
 
             open_pnl = self.pipeline.positions.total_unrealized(self._prices())
-            halt = self.pipeline.risk.check_kill_switches(open_pnl, self.broker.healthy())
+            feed_healthy = self._live_feed_healthy()
+            halt = self.pipeline.risk.check_kill_switches(
+                open_pnl, self.broker.healthy() and feed_healthy
+            )
             if halt:
                 self.journal.record_risk_event("kill_switch", halt)
                 self.notifier.send(f"KILL SWITCH: {halt}", level="ERROR")
@@ -332,6 +394,15 @@ class LiveOrchestrator:
             "ws_connected": bool(self.md.connected) if self.data_feed == "live" else None,
             "drivers": self._driver_symbols,
             "ltps": ltps,
+            "symbols_with_prices": len(self._prices()),
+            "registered_symbols": len(self.cfg.universe),
+            "bar_interval": self.cfg.bar_interval,
+            "live_ticks_received": self.md.live_ticks_received,
+            "last_poll_rows": self.md.last_poll_rows,
+            "last_poll_at": self.md.last_poll_at,
+            "last_live_tick_at": self.md.last_live_tick_at,
+            "last_live_tick_symbol": self.md.last_live_tick_symbol,
+            "unmapped_quote_rows": self.md.unmapped_quote_rows,
         }
 
     def _flatten_all(self, reason: ExitReason) -> None:
