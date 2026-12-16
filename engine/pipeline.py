@@ -8,6 +8,8 @@ gate passes; otherwise the setup is skipped and the reason is journalled.
 from __future__ import annotations
 
 from datetime import datetime
+import json
+from pathlib import Path
 from typing import Dict, List, Optional
 
 import pandas as pd
@@ -70,7 +72,52 @@ class TradingPipeline:
         self.event_store = event_store
         self.intelligence_on = decision_engine is not None
         self._strat_by_name = {s.name: s for s in strategies}
-        self.strategy_diagnostics = {s.name: dict(bars_checked=0, signals_generated=0, signals_allowed=0, signals_blocked=0, risk_rejections=0, entries_filled=0) for s in strategies}
+        self.strategy_diagnostics = {s.name: dict(bars_checked=0, no_signal=0, signals_generated=0, signals_allowed=0, signals_blocked=0, risk_rejections=0, entries_filled=0, errors=0) for s in strategies}
+        self.runtime_diagnostics = dict(bars_received=0, symbols_evaluated=0, time_blocked=0, kill_switch_blocked=0, position_blocked=0, cooldown_blocked=0, last_bar_at=None, last_symbol=None)
+        self._cooldown_cache_date = None
+        self._cooldown_cache_signature = None
+        self._cooldown_symbols = set()
+
+    def _daily_cooldown_symbols(self, now: datetime) -> set:
+        """Symbols stopped out or forcibly closed by a kill switch today.
+
+        Read all run journals so the block survives engine restarts and applies
+        across strategies. Ordinary target/time/manual/square-off exits do not
+        trigger the cooldown.
+        """
+        day = now.strftime("%Y%m%d")
+        log_dir = Path(__file__).resolve().parent.parent / "logs"
+        files = sorted(log_dir.glob(f"orders_{day}_*.jsonl"))
+        signature = tuple((p.name, p.stat().st_mtime_ns, p.stat().st_size) for p in files)
+        if day == self._cooldown_cache_date and signature == self._cooldown_cache_signature:
+            return self._cooldown_symbols
+
+        open_symbols = set()
+        blocked = set()
+        trigger_reasons = {"stop_loss", "trailing_stop", "kill_switch"}
+        for path in files:
+            try:
+                with path.open() as fh:
+                    for line in fh:
+                        try:
+                            event = json.loads(line)
+                        except (json.JSONDecodeError, TypeError):
+                            continue
+                        symbol = str(event.get("symbol", "")).upper()
+                        if not symbol:
+                            continue
+                        if event.get("action") == "OPEN":
+                            open_symbols.add(symbol)
+                        elif event.get("action") == "CLOSE":
+                            open_symbols.discard(symbol)
+                            if event.get("reason") in trigger_reasons:
+                                blocked.add(symbol)
+            except OSError as exc:
+                logger.warning("Could not read daily cooldown journal %s: %s", path, exc)
+        self._cooldown_cache_date = day
+        self._cooldown_cache_signature = signature
+        self._cooldown_symbols = blocked
+        return blocked
 
     def attach_intelligence(self, bundle) -> None:
         """Wire an IntelligenceBundle into an already-constructed pipeline."""
@@ -86,6 +133,10 @@ class TradingPipeline:
     def on_bar(self, symbol: str, ctx: StrategyContext, available_margin: float,
                api_healthy: bool = True) -> None:
         """Evaluate one symbol on a freshly-closed bar."""
+        self.runtime_diagnostics["bars_received"] += 1
+        self.runtime_diagnostics["symbols_evaluated"] += 1
+        self.runtime_diagnostics["last_bar_at"] = ctx.now.isoformat(timespec="seconds")
+        self.runtime_diagnostics["last_symbol"] = symbol
         self.positions.on_bar_close(symbol)
 
         # 1) Manage the existing position first (protective exits take priority).
@@ -95,13 +146,23 @@ class TradingPipeline:
         open_pnl = self.positions.total_unrealized({symbol: ctx.price})
         halt = self.risk.check_kill_switches(open_pnl, api_healthy)
         if halt:
+            self.runtime_diagnostics["kill_switch_blocked"] += 1
             return
 
         # 3) Session-time gate for *new* entries.
         if not self.risk.can_open_new(ctx.now):
+            self.runtime_diagnostics["time_blocked"] += 1
             return
         if self.positions.has(symbol):
+            self.runtime_diagnostics["position_blocked"] += 1
             return  # one position per symbol (no averaging/pyramiding)
+        if symbol.upper() in self._daily_cooldown_symbols(ctx.now):
+            self.runtime_diagnostics["cooldown_blocked"] += 1
+            self.journal.record_skip(
+                symbol, "symbol_cooldown",
+                "blocked for the rest of the trading day after stop-loss/trailing-stop/kill-switch exit",
+            )
+            return
 
         # 4) Attach the market context + active events so strategies AND the
         #    decision engine see the same synthesized picture (built once/bar).
@@ -119,9 +180,11 @@ class TradingPipeline:
             try:
                 sig = strat.generate_signal(ctx)
             except Exception as exc:  # noqa: BLE001 - one bad strat must not kill the loop
+                stats["errors"] += 1
                 logger.exception("Strategy %s failed on %s: %s", strat.name, symbol, exc)
                 continue
             if sig is None:
+                stats["no_signal"] += 1
                 continue
             stats["signals_generated"] += 1
 
@@ -183,7 +246,18 @@ class TradingPipeline:
 
     def _evaluate(self, strat: Strategy, sig: Signal, ctx: StrategyContext,
                   persist: bool = True) -> StrategyDecision:
-        """Run technical + event + intermarket scoring -> composite decision."""
+        """Run technical + event + intermarket scoring -> composite decision.
+
+        Cash-equity paper mode is long-only: SELL signals are rejected as new
+        entries. SELL remains valid only as the closing side of an existing BUY.
+        """
+        if sig.side.value == "SELL":
+            return StrategyDecision(
+                strategy_name=strat.name, symbol=sig.symbol, base_signal=sig.side,
+                final_signal_score=0.0, trade_allowed=False,
+                rejection_reasons=["long-only mode: short-selling is disabled; SELL entry blocked"],
+                signal=sig,
+            )
         technical = self.scorer.score(sig)
 
         # Legacy path: no intelligence wired -> technical-only decision.
