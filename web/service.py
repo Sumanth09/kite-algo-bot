@@ -29,6 +29,7 @@ from config.settings import AppConfig, load_config
 from utils.logger import get_logger
 from utils.types import Mode
 from data.history_store import HistoricalDataStore
+from engine.intelligent_paper import IntelligentPaperEngine
 
 logger = get_logger("web_service")
 
@@ -53,9 +54,11 @@ class BotService:
         self._scheduler_state: Dict[str, Any] = {
             "enabled": True, "start_time": "09:10", "last_started_date": None,
             "last_error": None, "mode": "paper", "data_feed": "live",
+            "retry_after": None,
         }
         self._scheduler_thread: Optional[threading.Thread] = None
-        self._session_meta: Dict[str, Any] = {"active": False}
+        self._session_meta: Dict[str, Any] = {"active": False, "status": "stopped"}
+        self._session_progress: Dict[str, Any] = {"status": "stopped", "stage": "Idle", "percent": 0, "processed": 0, "total": 0, "updated_at": None}
         self._progress = 0.0
 
         # backtest state
@@ -80,11 +83,50 @@ class BotService:
         self._scan_result: Optional[Dict[str, Any]] = None
         self._scan_error: Optional[str] = None
 
+        # Independent intelligent paper book. It only subscribes to the primary
+        # orchestrator's completed-candle callbacks; it never owns a market feed.
+        self._intelligent_engine = IntelligentPaperEngine()
+        self._intelligent_attached_md = None
+        self._intelligent_attach_thread = threading.Thread(
+            target=self._intelligent_feed_scheduler, name="intelligent-paper-scheduler", daemon=True
+        )
+        self._intelligent_attach_thread.start()
+
         # Start only after all service state has been initialised.
         self._scheduler_thread = threading.Thread(
             target=self._auto_session_scheduler, name="daily-paper-scheduler", daemon=True
         )
         self._scheduler_thread.start()
+
+    def _intelligent_feed_scheduler(self) -> None:
+        """Independently attach the second paper book to the shared live candle feed."""
+        while True:
+            try:
+                orch = self._orch
+                if (orch is not None and self._session_meta.get("active")
+                        and self._session_meta.get("data_feed") == "live"
+                        and self._intelligent_attached_md is not orch.md):
+                    index_symbol = next((s for s in orch.cfg.index_symbols
+                                         if "NIFTY" in str(s).upper()), None)
+                    def on_completed_bar(symbol, bar, md=orch.md, idx=index_symbol):
+                        self._intelligent_engine.on_bar(symbol, bar, market_data=md, index_symbol=idx)
+                    orch.md.on_bar(on_completed_bar)
+                    self._intelligent_attached_md = orch.md
+                    self._intelligent_engine.feed_attached = True
+                    self._intelligent_engine.started_at = datetime.now().isoformat(timespec="seconds")
+                    logger.info("Intelligent paper engine attached to shared read-only live candle feed.")
+                elif self._intelligent_attached_md is not None and self._intelligent_attached_md is not getattr(orch, "md", None):
+                    self._intelligent_engine.feed_attached = False
+                    self._intelligent_attached_md = None
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Intelligent paper feed attachment failed")
+            threading.Event().wait(5)
+
+    def intelligent_status(self) -> Dict[str, Any]:
+        return self._intelligent_engine.status()
+
+    def intelligent_trades(self) -> List[Dict[str, Any]]:
+        return list(reversed(self._intelligent_engine.trades[-200:]))
 
     def _auto_session_scheduler(self) -> None:
         """Start paper-on-live-data once each NSE trading day at/after 09:10 IST.
@@ -99,7 +141,9 @@ class BotService:
                 now = datetime.now(self._scheduler_tz)
                 today = now.date().isoformat()
                 in_start_window = clock_time(9, 10) <= now.time() < clock_time(15, 20)
-                if (is_trading_day(now.date()) and in_start_window
+                retry_after = self._scheduler_state.get("retry_after")
+                retry_ready = not retry_after or now >= datetime.fromisoformat(retry_after)
+                if (is_trading_day(now.date()) and in_start_window and retry_ready
                         and self._scheduler_state.get("last_started_date") != today
                         and not self._session_meta.get("active")
                         and not self._session_starting):
@@ -107,6 +151,7 @@ class BotService:
                     if result.get("ok"):
                         self._scheduler_state["last_started_date"] = today
                         self._scheduler_state["last_error"] = None
+                        self._scheduler_state["retry_after"] = None
                         logger.info("Daily paper session scheduled for %s IST.", today)
                     else:
                         message = result.get("error", "Unable to start scheduled paper session.")
@@ -575,16 +620,23 @@ class BotService:
             if self._session_meta.get("active") or self._session_starting:
                 return {"ok": False, "error": "A session is already running or starting."}
             self._session_starting = True
+            self._session_meta = {"active": False, "status": "starting", "mode": "paper", "data_feed": data_feed, "started": datetime.now().isoformat(timespec="seconds")}
+            self._session_progress = {"status": "starting", "stage": "Queued", "detail": "Preparing paper session", "percent": 0, "processed": 0, "total": 0, "updated_at": datetime.now().isoformat(timespec="seconds")}
             if style:
                 self.overrides["style"] = style
             if data_feed == "live":
                 try:
                     result = self._start_live_data(mode)
-                except Exception:
+                except Exception as exc:
                     self._session_starting = False
+                    self._session_meta = {"active": False, "status": "failed", "error": str(exc)}
+                    self._session_progress.update({"status": "failed", "stage": "Failed", "detail": str(exc), "updated_at": datetime.now().isoformat(timespec="seconds")})
                     raise
                 if not result.get("ok"):
                     self._session_starting = False
+                    message = result.get("error", "Unable to start paper session.")
+                    self._session_meta = {"active": False, "status": "failed", "error": message}
+                    self._session_progress.update({"status": "failed", "stage": "Failed", "detail": message, "updated_at": datetime.now().isoformat(timespec="seconds")})
                 return result
             if mode == "live":
                 self._session_starting = False
@@ -605,6 +657,7 @@ class BotService:
         from replay import ReplayFeeder
         try:
             cfg = self.load_app_config("paper")
+            self._session_progress.update({"status": "starting", "stage": "Generating synthetic history", "detail": f"Preparing {len(cfg.universe)} stocks and {len(cfg.index_symbols)} indices for offline replay", "percent": 5, "processed": 0, "total": len(cfg.universe) + len(cfg.index_symbols), "updated_at": datetime.now().isoformat(timespec="seconds")})
             if cfg.style == "swing":
                 n = max(days, 200)
                 start = datetime.now() - timedelta(days=int(n * 1.6) + 40)
@@ -616,6 +669,7 @@ class BotService:
                 data = generate_universe(cfg.universe + cfg.index_symbols, start, days=days)
                 drivers = generate_drivers(start, days=days)
                 events = generate_events(cfg.universe, start, days=days)
+            self._session_progress.update({"status": "starting", "stage": "Preparing strategy engine", "detail": f"Synthetic history ready for {len(data)} instruments; building strategy indicators", "percent": 35, "processed": len(data), "total": len(cfg.universe) + len(cfg.index_symbols), "updated_at": datetime.now().isoformat(timespec="seconds")})
 
             orch = LiveOrchestrator(cfg)
             seed = {s: df.iloc[:60] for s, df in data.items()}
@@ -624,23 +678,35 @@ class BotService:
             orch.prepare(history=seed, index_history=index_seed,
                          driver_history=driver_seed, events=events)
             self._orch = orch
-            self._session_meta = {"active": True, "mode": "paper", "style": cfg.style,
+            self._session_meta = {"active": True, "status": "running", "mode": "paper", "style": cfg.style,
                                   "data_feed": "sim",
                                   "started": datetime.now().isoformat(timespec="seconds")}
+            self._session_starting = False
+            replay_total = sum(max(0, len(df) - 60) for df in {**data, **drivers}.values())
+            self._session_progress.update({"status": "running", "stage": "Offline replay running", "detail": f"Replaying {replay_total:,} bars across {len(data) + len(drivers)} instruments", "percent": 40, "processed": 0, "total": replay_total, "updated_at": datetime.now().isoformat(timespec="seconds")})
+
+            def report_replay_progress(p):
+                self._progress = p
+                processed = int(replay_total * p)
+                self._session_progress.update({"status": "running", "stage": "Offline replay running", "detail": f"Processed {processed:,} of {replay_total:,} bars", "percent": 40 + int(60 * p), "processed": processed, "total": replay_total, "updated_at": datetime.now().isoformat(timespec="seconds")})
 
             feeder = ReplayFeeder(
                 orch.md, {**data, **drivers}, warmup=60, delay=speed,
                 should_stop=lambda: self._stop_flag,
-                on_progress=lambda p: setattr(self, "_progress", p),
+                on_progress=report_replay_progress,
             )
             feeder.run()
             orch.shutdown()
         except Exception as exc:  # noqa: BLE001
             logger.exception("Paper session failed")
-            self._session_meta["error"] = str(exc)
+            self._session_meta.update({"active": False, "status": "failed", "error": str(exc)})
+            self._session_progress.update({"status": "failed", "stage": "Failed", "detail": str(exc), "updated_at": datetime.now().isoformat(timespec="seconds")})
         finally:
             self._session_meta["active"] = False
             self._session_starting = False
+            if self._session_meta.get("status") != "failed":
+                self._session_meta["status"] = "stopped"
+                self._session_progress.update({"status": "stopped", "stage": "Stopped", "detail": "Paper session stopped or replay completed", "updated_at": datetime.now().isoformat(timespec="seconds")})
 
     def _start_live_data(self, mode: str) -> Dict[str, Any]:
         """Start Upstox live market data with paper or guarded live execution."""
@@ -658,25 +724,55 @@ class BotService:
     def _run_live_session(self, cfg, mode: str) -> None:
         from engine.orchestrator import LiveOrchestrator
         try:
+            self._session_progress.update({"status": "starting", "stage": "Creating engine", "detail": "Initializing paper broker and market-data engine", "percent": 2, "updated_at": datetime.now().isoformat(timespec="seconds")})
             orch = LiveOrchestrator(cfg)
             orch.data_feed = "live"
+            def report_progress(stage, percent, processed=0, total=0, detail=None):
+                self._session_progress.update({"status": "starting", "stage": stage, "detail": detail or stage, "percent": int(percent), "processed": int(processed), "total": int(total), "updated_at": datetime.now().isoformat(timespec="seconds")})
+            orch.progress_callback = report_progress
             summary = orch.prepare_live()
             self._orch = orch
+            # Restore cumulative day risk after any engine restart.
+            daily_trades = self._daily_order_ledger()
+            risk_state = orch.pipeline.risk.state
+            daily_realized = sum(float(t.get("net_pnl", 0) or 0) for t in daily_trades)
+            risk_state.realized_pnl = daily_realized
+            risk_state.trades_today = len(daily_trades)
+            losses = 0
+            for trade in daily_trades:
+                losses = losses + 1 if float(trade.get("net_pnl", 0) or 0) < 0 else 0
+            risk_state.consecutive_losses = losses
+            risk_state.peak_equity = max(risk_state.starting_capital,
+                                         risk_state.starting_capital + daily_realized)
             self._session_meta = {
-                "active": True, "mode": mode, "style": cfg.style, "data_feed": "live",
+                "active": True, "status": "running", "mode": mode, "style": cfg.style, "data_feed": "live",
                 "summary": summary,
                 "started": datetime.now().isoformat(timespec="seconds"),
             }
+            self._session_starting = False
+            self._session_progress.update({"status": "running", "stage": "Running", "detail": "Paper trading loop started; monitoring live Upstox quotes", "percent": 100, "updated_at": datetime.now().isoformat(timespec="seconds")})
             orch.run()  # blocks until close / stop; calls shutdown internally
         except Exception as exc:  # noqa: BLE001
             logger.exception("Live-data session failed")
-            self._session_meta = {"active": False, "error": str(exc)}
+            self._session_meta = {"active": False, "status": "failed", "error": str(exc)}
+            self._session_progress.update({"status": "failed", "stage": "Failed", "detail": str(exc), "updated_at": datetime.now().isoformat(timespec="seconds")})
             # A failed paper startup must be retried by the daily scheduler.
             if mode == "paper":
                 self._scheduler_state["last_started_date"] = None
                 self._scheduler_state["last_error"] = str(exc)
+                self._scheduler_state["retry_after"] = (datetime.now(self._scheduler_tz) + timedelta(seconds=60)).isoformat()
         finally:
+            # A risk kill-switch ends today's session; never restart blindly
+            # into a fresh in-memory risk state after a protective halt.
+            risk_state = getattr(getattr(getattr(self, "_orch", None), "pipeline", None), "risk", None)
+            if mode == "paper" and risk_state is not None and risk_state.state.halted:
+                self._scheduler_state["last_started_date"] = datetime.now(self._scheduler_tz).date().isoformat()
+                self._scheduler_state["last_error"] = risk_state.state.halt_reason
+                self._scheduler_state["retry_after"] = None
             self._session_meta["active"] = False
+            if self._session_meta.get("status") != "failed":
+                self._session_meta["status"] = "stopped"
+                self._session_progress.update({"status": "stopped", "stage": "Stopped", "detail": "Paper session stopped", "updated_at": datetime.now().isoformat(timespec="seconds")})
             self._session_starting = False
 
     def upstox_connection_status(self) -> Dict[str, Any]:
@@ -721,17 +817,98 @@ class BotService:
         return {"ok": True}
 
     # ==================================================================
+    # Daily paper ledger (append-only order journals survive engine restarts)
+    # ==================================================================
+    def _daily_order_ledger(self, include_pre_reset: bool = False, all_days: bool = False) -> List[Dict[str, Any]]:
+        day_key = datetime.now(self._scheduler_tz).strftime("%Y%m%d")
+        completed: List[Dict[str, Any]] = []
+        reset_path = _LOG_DIR / f"paper_reset_{day_key}.json"
+        reset_epoch = 0.0
+        try:
+            if not include_pre_reset and reset_path.exists():
+                reset_epoch = float(json.loads(reset_path.read_text()).get("reset_epoch", 0) or 0)
+        except (OSError, ValueError, TypeError):
+            logger.exception("Unable to read paper reset marker %s", reset_path)
+        journal_paths = _LOG_DIR.glob("orders_*.jsonl") if all_days else _LOG_DIR.glob(f"orders_{day_key}_*.jsonl")
+        # Archive only dated paper-session journals; exclude synthetic/backtest ledgers.
+        journal_paths = [p for p in journal_paths if len(p.stem.split("_")) >= 3 and p.stem.split("_")[1].isdigit()]
+        for path in sorted(journal_paths):
+            open_by_symbol: Dict[str, List[Dict[str, Any]]] = {}
+            try:
+                with path.open() as fh:
+                    for line in fh:
+                        try:
+                            event = json.loads(line)
+                        except (TypeError, ValueError):
+                            continue
+                        # Apply the paper reset to each journal event, not the
+                        # file mtime: an old journal can be appended/touched later.
+                        if reset_epoch and not include_pre_reset:
+                            try:
+                                event_dt = datetime.fromisoformat(str(event.get("ts") or ""))
+                                if event_dt.tzinfo is None:
+                                    event_dt = event_dt.replace(tzinfo=self._scheduler_tz)
+                                if event_dt.timestamp() < reset_epoch:
+                                    continue
+                            except (TypeError, ValueError, OverflowError):
+                                continue
+                        symbol = str(event.get("symbol") or "")
+                        if event.get("action") == "OPEN":
+                            open_by_symbol.setdefault(symbol, []).append(event)
+                        elif event.get("action") == "CLOSE":
+                            queue = open_by_symbol.get(symbol) or []
+                            entry = queue.pop(0) if queue else {}
+                            completed.append({
+                                "symbol": symbol, "side": entry.get("side", ""),
+                                "strategy": entry.get("strategy", ""),
+                                "qty": int(entry.get("qty", 0) or 0),
+                                "entry": float(entry.get("price", 0) or 0),
+                                "exit": float(event.get("price", 0) or 0),
+                                "entry_time": entry.get("ts", ""),
+                                "exit_time": event.get("ts", ""),
+                                "exit_reason": event.get("reason", ""),
+                                "net_pnl": float(event.get("pnl", 0) or 0),
+                                "return_pct": 0.0,
+                                "run_id": path.stem.replace("orders_", ""),
+                                "trade_date": path.stem.split("_")[1] if len(path.stem.split("_")) > 1 else "",
+                            })
+            except OSError:
+                logger.exception("Unable to read daily paper order journal %s", path)
+        completed.sort(key=lambda row: row.get("exit_time", ""))
+        return completed
+
+    # ==================================================================
     # Live state / feeds
     # ==================================================================
     def status(self) -> Dict[str, Any]:
         base = {
-            "session": self._session_meta,
+            "session": {**self._session_meta, "starting": self._session_starting},
+            "session_progress": dict(self._session_progress),
             "scheduler": {**self._scheduler_state,
                           "running": bool(self._scheduler_thread and self._scheduler_thread.is_alive()),
                           "timezone": "Asia/Kolkata"},
             "progress": round(self._progress, 3),
             "backtest": {"running": self._bt_running, "has_result": self._bt_result is not None},
         }
+        daily_trades = self._daily_order_ledger()
+        daily_realized = round(sum(float(t.get("net_pnl", 0) or 0) for t in daily_trades), 2)
+        day_key = datetime.now(self._scheduler_tz).strftime("%Y%m%d")
+        reset_path = _LOG_DIR / f"paper_reset_{day_key}.json"
+        reset_epoch = 0.0
+        try:
+            if reset_path.exists():
+                reset_epoch = float(json.loads(reset_path.read_text()).get("reset_epoch", 0) or 0)
+        except (OSError, ValueError, TypeError):
+            logger.exception("Unable to read paper reset marker %s", reset_path)
+        daily_sessions = sum(1 for p in _LOG_DIR.glob(f"decisions_{day_key}_*.jsonl")
+                             if not reset_epoch or p.stat().st_mtime >= reset_epoch)
+        base.update({
+            "daily_realized_pnl": daily_realized,
+            "daily_trades_count": len(daily_trades),
+            "daily_session_count": daily_sessions,
+            "realized_pnl": daily_realized,
+            "trades_count": len(daily_trades),
+        })
         orch = self._orch
         if orch is None:
             base.update({"equity": None, "positions": [], "kill_switch": None})
@@ -742,27 +919,35 @@ class BotService:
             realized = orch.pipeline.risk.state.realized_pnl
             snap = orch.portfolio.snapshot(positions, prices, realized)
             base.update({
-                "equity": snap.equity,
-                "cash": snap.cash,
-                "realized_pnl": snap.realized_pnl,
+                "equity": round(orch.cfg.capital + daily_realized + snap.unrealized_pnl, 2),
+                "cash": round(orch.cfg.capital + daily_realized + snap.unrealized_pnl - snap.gross_exposure, 2),
+                "realized_pnl": daily_realized,
                 "unrealized_pnl": snap.unrealized_pnl,
                 "open_risk": snap.open_risk,
                 "positions": [_position_json(p, prices.get(p.symbol, p.current_price))
                               for p in positions],
-                "trades_count": len(orch.pipeline.trades),
+                "trades_count": len(daily_trades),
+                "daily_realized_pnl": daily_realized,
+                "daily_trades_count": len(daily_trades),
+                "daily_session_count": daily_sessions,
                 "kill_switch": orch.pipeline.risk.state.halt_reason if orch.pipeline.risk.state.halted else None,
                 "run_id": orch.journal.run_id,
                 "data": orch.data_status(),
+                "strategy_diagnostics": {k: dict(v) for k, v in orch.pipeline.strategy_diagnostics.items()},
+                "runtime_diagnostics": dict(orch.pipeline.runtime_diagnostics),
             })
         except Exception as exc:  # noqa: BLE001
             base["status_error"] = str(exc)
         return base
 
     def trades(self) -> List[Dict[str, Any]]:
-        orch = self._orch
-        if orch is None:
-            return []
-        return [_trade_json(t) for t in orch.pipeline.trades]
+        return self._daily_order_ledger()
+
+    def trade_history(self) -> List[Dict[str, Any]]:
+        # The user-facing archive is intentionally restricted to DATAPATTNS.
+        # Keep the original append-only order journals intact for auditability.
+        rows = self._daily_order_ledger(include_pre_reset=True, all_days=True)
+        return [row for row in rows if str(row.get("symbol", "")).upper() == "DATAPATTNS"]
 
     def decisions(self, limit: int = 60) -> List[Dict[str, Any]]:
         orch = self._orch
@@ -770,6 +955,145 @@ class BotService:
             return []
         path = _LOG_DIR / f"decisions_{orch.journal.run_id}.jsonl"
         return _tail_jsonl(path, limit)
+
+    def live_scanner(self) -> List[Dict[str, Any]]:
+        """Latest per-stock strategy evaluation for the configured universe."""
+        orch = self._orch
+        if orch is None:
+            cfg = self.load_app_config("paper")
+            progress = dict(self._session_progress)
+            detail = str(progress.get("detail") or "Waiting for paper session startup")
+            return [{
+                "symbol": symbol, "price": None, "signal": "—", "status": "LOADING",
+                "strategy": "—", "score": None, "reason": detail,
+                "timestamp": None,
+            } for symbol in cfg.universe]
+        path = _LOG_DIR / f"decisions_{orch.journal.run_id}.jsonl"
+        latest: Dict[str, Dict[str, Any]] = {}
+        for row in _tail_jsonl(path, 6000):
+            symbol = str(row.get("symbol") or "").upper()
+            if not symbol:
+                continue
+            previous = latest.get(symbol)
+            score = float(row.get("final_score") or 0)
+            prev_score = float((previous or {}).get("final_score") or 0)
+            row_ts = str(row.get("ts") or "")
+            prev_ts = str((previous or {}).get("ts") or "")
+            if previous is None or row_ts > prev_ts or (row_ts == prev_ts and score > prev_score):
+                latest[symbol] = row
+        prices = orch._prices()
+        out = []
+        for symbol in orch.cfg.universe:
+            row = latest.get(str(symbol).upper(), {})
+            signal = str(row.get("base_signal") or "—").upper()
+            allowed = bool(row.get("trade_allowed"))
+            if not row:
+                status = "WAITING"
+            elif allowed:
+                status = "BUY READY" if signal == "BUY" else "SELL READY"
+            elif signal in ("BUY", "SELL"):
+                status = "BLOCKED"
+            else:
+                status = "NO SIGNAL"
+            reasons = row.get("rejection_reasons") or []
+            out.append({
+                "symbol": symbol,
+                "price": prices.get(symbol),
+                "signal": signal,
+                "status": status,
+                "strategy": row.get("strategy") or "—",
+                "score": row.get("final_score"),
+                "reason": "; ".join(str(x) for x in reasons) if reasons else ("Trade allowed by filters" if allowed else "No qualifying signal yet"),
+                "timestamp": row.get("ts"),
+            })
+        return out
+
+
+    def intelligence(self) -> Dict[str, Any]:
+        """Dashboard-ready diagnostics and realized strategy performance."""
+        orch = self._orch
+        decision_rows = self.decisions(limit=6000) if orch else []
+        strategy_names = list((getattr(getattr(orch, "cfg", None), "strategies", {}) or {}).keys()) if orch else []
+        decision_stats: Dict[str, Dict[str, Any]] = {}
+        for name in strategy_names:
+            decision_stats[name] = {"evaluated": 0, "buy_signals": 0, "sell_signals": 0,
+                                    "allowed": 0, "rejected": 0}
+        for row in decision_rows:
+            name = str(row.get("strategy") or "unknown")
+            stat = decision_stats.setdefault(name, {"evaluated": 0, "buy_signals": 0,
+                "sell_signals": 0, "allowed": 0, "rejected": 0})
+            stat["evaluated"] += 1
+            signal = str(row.get("base_signal") or "").upper()
+            if signal == "BUY":
+                stat["buy_signals"] += 1
+            elif signal == "SELL":
+                stat["sell_signals"] += 1
+            if row.get("trade_allowed"):
+                stat["allowed"] += 1
+            else:
+                stat["rejected"] += 1
+
+        trades = self._daily_order_ledger()
+        pnl_stats: Dict[str, Dict[str, Any]] = {}
+        for trade in trades:
+            name = str(trade.get("strategy") or "unknown")
+            stat = pnl_stats.setdefault(name, {"trades": 0, "wins": 0, "losses": 0,
+                                                "net_pnl": 0.0, "gross_profit": 0.0,
+                                                "gross_loss": 0.0})
+            pnl = float(trade.get("net_pnl") or 0)
+            stat["trades"] += 1
+            stat["net_pnl"] += pnl
+            if pnl > 0:
+                stat["wins"] += 1
+                stat["gross_profit"] += pnl
+            elif pnl < 0:
+                stat["losses"] += 1
+                stat["gross_loss"] += abs(pnl)
+
+        strategies = []
+        for name in sorted(set(decision_stats) | set(pnl_stats)):
+            d = decision_stats.get(name, {})
+            p = pnl_stats.get(name, {})
+            count = int(p.get("trades", 0))
+            gp = float(p.get("gross_profit", 0))
+            gl = float(p.get("gross_loss", 0))
+            strategies.append({
+                "strategy": name, **d, "trades": count,
+                "wins": int(p.get("wins", 0)), "losses": int(p.get("losses", 0)),
+                "net_pnl": round(float(p.get("net_pnl", 0)), 2),
+                "win_rate": round(100 * int(p.get("wins", 0)) / count, 1) if count else None,
+                "profit_factor": round(gp / gl, 2) if gl else (None if not gp else "∞"),
+            })
+
+        status = self.status()
+        runtime = status.get("runtime_diagnostics") or {}
+        data = status.get("data") or {}
+        evaluated = int(runtime.get("symbols_evaluated") or 0)
+        blocked = int(runtime.get("time_blocked") or 0)
+        scanner = self.live_scanner() if orch else []
+        opportunities = [r for r in scanner if r.get("status") in ("BUY READY", "SELL READY")]
+        opportunities.sort(key=lambda r: float(r.get("score") or 0), reverse=True)
+        return {
+            "decision_log_rows": len(decision_rows),
+            "decision_evaluations": sum(v["evaluated"] for v in decision_stats.values()),
+            "evaluated_symbols": evaluated,
+            "time_blocked": blocked,
+            "other_runtime_evaluations": max(0, evaluated - blocked),
+            "time_window_closed": bool(blocked and evaluated and blocked >= evaluated),
+            "strategies": strategies,
+            "opportunities": opportunities[:20],
+            "feed": {
+                "connected": bool(data.get("ws_connected")),
+                "priced_symbols": int(data.get("symbols_with_prices") or 0),
+                "registered_symbols": int(data.get("registered_symbols") or 0),
+                "ticks": int(data.get("live_ticks_received") or 0),
+                "last_tick_at": data.get("last_live_tick_at"),
+                "last_tick_symbol": data.get("last_live_tick_symbol"),
+                "unmapped_rows": int(data.get("unmapped_quote_rows") or 0),
+            },
+            "closed_trades": len(trades),
+            "net_pnl": round(sum(float(t.get("net_pnl") or 0) for t in trades), 2),
+        }
 
     def events(self, limit: int = 100) -> List[Dict[str, Any]]:
         orch = self._orch
