@@ -32,6 +32,10 @@ class UpstoxBroker(BrokerBase):
         self._per_second = max(0.2, per_second)
         self._per_day = per_day
         self._ltp_cache: Dict[str,float] = {}
+        self._health_checked_at = 0.0
+        self._health_cached = False
+        self.last_health_error = None
+        self._health_cache_seconds = 20.0
         self.session = requests.Session()
         self.session.headers.update({"Accept":"application/json","Authorization":f"Bearer {access_token}"})
 
@@ -40,6 +44,11 @@ class UpstoxBroker(BrokerBase):
         for attempt in range(self.retries + 1):
             try:
                 r = self.session.request(method, url, timeout=15, **kwargs)
+                if r.status_code == 401:
+                    raise BrokerError(
+                        "Upstox access token is invalid or expired (HTTP 401). "
+                        "Reconnect Upstox from Setup → Connect Upstox before starting live-data paper trading."
+                    )
                 if r.status_code >= 400:
                     raise BrokerError(f"Upstox API {r.status_code}: {r.text[:500]}")
                 data = r.json()
@@ -152,10 +161,21 @@ class UpstoxBroker(BrokerBase):
             return self._ltp_cache.get(symbol)
 
     def healthy(self) -> bool:
+        """Rate-limited broker health probe with cached result and diagnostics."""
+        now = time.monotonic()
+        if now - self._health_checked_at < self._health_cache_seconds:
+            return self._health_cached
+        self._health_checked_at = now
         try:
             self._request("GET", f"{API}/v2/user/profile")
+            self._health_cached = True
+            self.last_health_error = None
             return True
-        except Exception: return False
+        except Exception as exc:
+            self._health_cached = False
+            self.last_health_error = str(exc)[:240]
+            log.warning("Upstox broker health probe failed: %s", self.last_health_error)
+            return False
 
     def profile(self):
         return self._request("GET", f"{API}/v2/user/profile")

@@ -29,6 +29,7 @@ class LiquidityBreakout(Strategy):
         min_rvol = float(self._p("min_rvol", 1.8))
         atr_mult = float(self._p("atr_stop_mult", 1.2))
         target_rr = float(self._p("target_rr", 2.0))
+        max_extension_atr = float(self._p("max_extension_atr", 0.35))
 
         df = ctx.df
         if len(df) < lookback + 2:
@@ -45,6 +46,10 @@ class LiquidityBreakout(Strategy):
         price = ctx.price
         side = None
         if price > hi:
+            # Do not chase a breakout after price has already stretched too far
+            # above the prior range. Wait for a fresh setup/retest instead.
+            if price - hi > max_extension_atr * atr_val:
+                return None
             side = Side.BUY
             stop = round_to_tick(max(hi - atr_mult * atr_val, price - 2 * atr_mult * atr_val))
         elif price < lo:

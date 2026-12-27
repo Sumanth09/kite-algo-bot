@@ -39,13 +39,31 @@ class FrameIntermarketSource(IntermarketSource):
         if df is not None and not df.empty:
             self._frames[driver] = df
 
+    @staticmethod
+    def _naive_ist_frame(df: pd.DataFrame) -> pd.DataFrame:
+        """Return a sorted copy indexed by timezone-naive Asia/Kolkata time."""
+        if df is None or df.empty:
+            return df
+        out = df.copy()
+        idx = pd.DatetimeIndex(pd.to_datetime(out.index, errors="coerce"))
+        if idx.tz is not None:
+            idx = idx.tz_convert("Asia/Kolkata").tz_localize(None)
+        out.index = idx
+        out = out[~out.index.isna()]
+        return out.sort_index()
+
     def snapshot(self, now: Optional[datetime] = None) -> Dict[str, pd.DataFrame]:
-        if now is None:
-            return dict(self._frames)
         out: Dict[str, pd.DataFrame] = {}
-        ts = pd.Timestamp(now)
-        for driver, df in self._frames.items():
-            sliced = df.loc[:ts]
+        ts = None
+        if now is not None:
+            ts = pd.Timestamp(now)
+            if ts.tzinfo is not None:
+                ts = ts.tz_convert("Asia/Kolkata").tz_localize(None)
+        for driver, original in self._frames.items():
+            df = self._naive_ist_frame(original)
+            if df is None or df.empty:
+                continue
+            sliced = df if ts is None else df.loc[:ts]
             if not sliced.empty:
                 out[driver] = sliced
         return out

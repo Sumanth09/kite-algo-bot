@@ -24,9 +24,68 @@ document.querySelectorAll(".tab").forEach((tab) => {
     document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
     document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
     tab.classList.add("active");
-    $("view-" + tab.dataset.view).classList.add("active");
+    if (tab.dataset.view) {
+      $("view-" + tab.dataset.view).classList.add("active");
+      if (tab.dataset.view === "research") loadKnowledge();
+    }
   };
 });
+
+// ---------- public market research ----------
+async function loadKnowledge() {
+  const btn = $("btnKnowledgeRefresh");
+  if (btn) { btn.disabled = true; btn.textContent = "Refreshing…"; }
+  try {
+    const s = await api("/api/knowledge/status");
+    const recent = s.recent || [];
+    const sources = s.sources || [];
+    const lessons = s.official_lessons || [];
+    const enabled = !!s.enabled;
+    const tiles = [
+      ["Research layer", enabled ? "Enabled" : "Disabled"],
+      ["Public items cached", fmt(s.community_items)],
+      ["Sources configured", fmt(s.source_count)],
+      ["Last refresh", s.last_refresh ? new Date(s.last_refresh).toLocaleString("en-IN") : "Not yet"]
+    ];
+    $("knowledgeMetrics").innerHTML = tiles.map(([label,value]) =>
+      '<div class="intel-tile blue"><strong>' + safeCell(value) + '</strong><span>' + label + '</span></div>'
+    ).join("");
+    $("knowledgeStatus").textContent = (s.mode || "Unknown mode") +
+      " · Execution authority: " + (s.execution_authority ? "enabled" : "disabled") +
+      " · Public research is advisory only; it cannot create orders or override risk controls.";
+    $("knowledgeSources").innerHTML = sources.length
+      ? '<ul>' + sources.map(x => '<li>' + safeCell(x) + '</li>').join("") + '</ul>'
+      : "No sources are currently configured.";
+    $("knowledgeLessons").innerHTML = lessons.length
+      ? lessons.map(x => '<p><strong>' + safeCell(x.name) + '</strong> — ' + safeCell(x.lesson) +
+          ' <a href="' + safeCell(x.url) + '" target="_blank" rel="noopener">Official reference</a></p>').join("")
+      : "No official references available.";
+    $("knowledgeRecent").innerHTML = recent.length
+      ? '<tr><th>Source</th><th>Discussion</th><th>Published</th><th>Type</th></tr>' +
+        recent.slice(0,30).map(x => '<tr><td>' + safeCell(x.source) + '</td><td><a href="' +
+          safeCell(x.url) + '" target="_blank" rel="noopener">' + safeCell(x.title) +
+          '</a><div class="muted">' + safeCell(x.summary || "") + '</div></td><td>' +
+          safeCell(x.published || "—") + '</td><td>' + (x.risk_topic ? "Risk topic" : "General") +
+          '</td></tr>').join("")
+      : '<tr><td class="muted">No public items cached yet.</td></tr>';
+    $("knowledgeErrors").textContent = (s.last_errors || []).length
+      ? "Source availability notes: " + s.last_errors.join(" · ")
+      : "";
+  } catch (e) {
+    $("knowledgeStatus").textContent = "Could not load research status: " + (e.message || e);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "Refresh research"; }
+  }
+}
+if ($("btnKnowledgeRefresh")) $("btnKnowledgeRefresh").onclick = async () => {
+  const btn = $("btnKnowledgeRefresh");
+  btn.disabled = true; btn.textContent = "Refreshing…";
+  try {
+    const r = await api("/api/knowledge/refresh", "POST", {});
+    toast(r.error || (r.ok === false ? "Refresh did not complete." : "Research refresh requested."));
+  } catch (e) { toast("Research refresh failed: " + (e.message || e)); }
+  await loadKnowledge();
+};
 
 // ---------- setup ----------
 async function loadConfig() {
@@ -383,7 +442,7 @@ $("btnLoadTradeHistory").onclick = async () => {
   try {
     const rows = await api("/api/trades/history");
     $("historicalTrades").innerHTML = tradeTable(rows);
-    $("tradeHistoryCount").textContent = ` · ${rows.length} DATAPATTNS trades retained`;
+    $("tradeHistoryCount").textContent = ` · ${rows.length} historical trades across all symbols`;
     btn.textContent = "Refresh historical trades";
   } catch (e) {
     $("historicalTrades").innerHTML = `<tr><td class="muted">Could not load trade history.</td></tr>`;
@@ -393,11 +452,12 @@ $("btnLoadTradeHistory").onclick = async () => {
 
 function tradeTable(trades) {
   if (!trades || !trades.length) return `<tr><td class="muted">No trades yet.</td></tr>`;
-  const head = `<tr><th>date</th><th>symbol</th><th>side</th><th>strategy</th><th>shares</th><th>entry</th><th>exit</th><th>exit reason</th><th>net P&amp;L</th></tr>`;
+  const head = `<tr><th>date</th><th>symbol</th><th>side</th><th>strategy</th><th>shares</th><th>entry</th><th>exit</th><th>gross P&amp;L</th><th>charges</th><th>net P&amp;L</th><th>exit reason</th></tr>`;
   const rows = trades.slice().reverse().map((t) =>
     `<tr><td>${t.trade_date || (t.exit_time || "").slice(0, 10)}</td><td>${t.symbol}</td><td><span class="pill ${(t.side || "").toLowerCase()}">${t.side}</span></td>
       <td>${t.strategy}</td><td>${t.qty}</td><td>${fmt(t.entry, 2)}</td><td>${fmt(t.exit, 2)}</td>
-      <td class="muted">${t.exit_reason}</td><td class="${cls(t.net_pnl)}">${fmt(t.net_pnl, 0)}</td></tr>`).join("");
+      <td class="${cls(t.gross_pnl)}">${fmt(t.gross_pnl, 2)}</td><td>${fmt(t.charges_est, 2)}</td>
+      <td class="${cls(t.net_pnl)}">${fmt(t.net_pnl, 2)}</td><td class="muted">${t.exit_reason}</td></tr>`).join("");
   return head + rows;
 }
 
@@ -472,9 +532,14 @@ async function pollStatus() {
       $("feedStatus").innerHTML = "";
     }
 
+    const totalPnl = Number(s.realized_pnl || 0) + Number(s.unrealized_pnl || 0);
     const m = [
-      ["Equity", fmt(s.equity, 0)], ["Realized", fmt(s.realized_pnl, 0), cls(s.realized_pnl)],
-      ["Unrealized", fmt(s.unrealized_pnl, 0), cls(s.unrealized_pnl)], ["Open risk", fmt(s.open_risk, 0)],
+      ["Total P&L", fmt(totalPnl, 0), cls(totalPnl)],
+      ["Gross realized", fmt(s.gross_pnl, 2), cls(s.gross_pnl)],
+      ["Charges", fmt(s.estimated_charges, 2)],
+      ["Net realized", fmt(s.net_pnl ?? s.realized_pnl, 2), cls(s.net_pnl ?? s.realized_pnl)],
+      ["Equity", fmt(s.equity, 0)], ["Unrealized", fmt(s.unrealized_pnl, 0), cls(s.unrealized_pnl)],
+      ["Open risk", fmt(s.open_risk, 0)],
     ];
     $("liveMetrics").innerHTML = m.map(([l, v, c]) =>
       `<div class="card metric"><div class="v ${c || ""}">${v}</div><div class="l">${l}</div></div>`).join("");
@@ -568,21 +633,49 @@ function renderDecisions(dec) {
 async function pollIntelligent() {
   try {
     const s = await api("/api/intelligent/status");
-    const tiles = [["Virtual equity", "₹" + fmt(s.equity,0)],["Net realized", "₹" + fmt(s.realized_pnl,0)],["Open P&L", "₹" + fmt(s.unrealized_pnl,0)],["Closed trades", fmt(s.closed_trades)]];
-    $("intelligentMetrics").innerHTML = tiles.map(([l,v]) => '<div class="intel-tile blue"><strong>' + safeCell(v) + '</strong><span>' + l + '</span></div>').join("");
-    $("intelligentStatus").textContent = (s.feed_attached ? "Shared Upstox candle feed attached" : "Waiting for primary paper engine's live feed") + " · " + s.status + " · " + (s.execution_guard || "paper-only") + " · Risk/trade " + fmt(s.risk_per_trade_pct,2) + "% · Max positions " + fmt(s.max_positions) + " · Win rate " + (s.win_rate == null ? "—" : fmt(s.win_rate,1)+"%") + " · Profit factor " + (s.profit_factor == null ? "—" : s.profit_factor);
+    const totalPnl = Number(s.realized_pnl || 0) + Number(s.unrealized_pnl || 0);
+    const tiles = [["Total P&L", "₹" + fmt(totalPnl,2), cls(totalPnl)],["Available cash", "₹" + fmt(s.available_cash,0)],["Invested in open stocks", "₹" + fmt(s.invested_value,0)],["Virtual equity", "₹" + fmt(s.equity,0)],["Open P&L", "₹" + fmt(s.unrealized_pnl,0)],["Gross realized", "₹" + fmt(s.gross_pnl,2), cls(s.gross_pnl)],["Charges", "₹" + fmt(s.estimated_charges,2)],["Net realized", "₹" + fmt(s.net_pnl ?? s.realized_pnl,2), cls(s.net_pnl ?? s.realized_pnl)],["Closed trades", fmt(s.closed_trades)]];
+    $("intelligentMetrics").innerHTML = tiles.map(([l,v,c]) => '<div class="intel-tile blue"><strong class="' + (c || '') + '">' + safeCell(v) + '</strong><span>' + l + '</span></div>').join("");
+    const scan=s.scanner||{}, diag=s.diagnostics||{}, prog=s.scan_progress||{};
+    const regimeLabel = ({uptrend:"Bullish trend",downtrend:"Bearish trend",range:"Sideways",high_volatility:"High volatility",unknown:"Waiting for market data"})[s.market_regime] || "Waiting for market data";
+    $("intelligentStatus").textContent = "Scanner: " + (scan.status||s.status||"starting") + " · Market: " + regimeLabel + " · Entry cutoff: " + (s.entry_cutoff||"14:45") + " · Square-off: " + (s.square_off_time||"15:10") + " · Paper only";
+    const coverage = Math.max(0, Math.min(100, Number(prog.coverage_pct||0)));
+    $("intelligentProgressBar").style.width = coverage + "%";
+    $("intelligentProgressPct").textContent = coverage.toFixed(1) + "%";
+    $("intelligentProgressText").textContent = fmt(prog.symbols_covered) + " of " + fmt(prog.symbols_total) + " stocks checked · Currently checking: " + (prog.last_symbol||"waiting");
+    const scanTiles = [["Bars evaluated",fmt(prog.bars_evaluated)], ["Setups found",fmt(prog.setups_seen)], ["Filtered / rejected",fmt(prog.rejected)], ["No setup",fmt(prog.no_setup)], ["Paper entries",fmt(prog.accepted_entries)], ["Open positions",fmt((s.positions||[]).length)]];
+    $("intelligentScanMetrics").innerHTML = scanTiles.map(([label,value]) => '<div class="intel-tile slate"><strong>' + safeCell(value) + '</strong><span>' + label + '</span></div>').join("");
+    const last = diag.last_rejection;
+    $("intelligentLastAction").textContent = last ? "Latest rejection: " + last.symbol + " — " + last.reason : "No rejected setup recorded yet.";
     const pos=s.positions||[];
-    $("intelligentPositions").innerHTML=pos.length?'<tr><th>Stock</th><th>Qty</th><th>Entry</th><th>LTP</th><th>Stop</th><th>Target</th><th>Strategy</th></tr>'+pos.map(p=>'<tr><td>'+safeCell(p.symbol)+'</td><td>'+fmt(p.qty)+'</td><td>'+fmt(p.entry,2)+'</td><td>'+fmt(p.last_price,2)+'</td><td>'+fmt(p.stop,2)+'</td><td>'+fmt(p.target,2)+'</td><td>'+safeCell(p.strategy)+'</td></tr>').join(""):'<tr><td class="muted">No open intelligent-engine positions.</td></tr>';
+    $("intelligentPositions").innerHTML=pos.length?'<tr><th>Stock</th><th>Qty</th><th>Entry</th><th>LTP</th><th>Unrealized P&amp;L</th><th>Stop</th><th>Target</th><th>Strategy</th></tr>'+pos.map(p=>{const qty=Number(p.qty)||0,entry=Number(p.entry)||0,ltp=Number(p.last_price)||0;const pnl=(String(p.side||"BUY").toUpperCase()==="SELL"?entry-ltp:ltp-entry)*qty;return '<tr><td>'+safeCell(p.symbol)+'</td><td>'+fmt(qty)+'</td><td>'+fmt(entry,2)+'</td><td>'+fmt(ltp,2)+'</td><td class="'+cls(pnl)+'">₹'+fmt(pnl,2)+'</td><td>'+fmt(p.stop,2)+'</td><td>'+fmt(p.target,2)+'</td><td>'+safeCell(p.strategy)+'</td></tr>';}).join(""):'<tr><td class="muted">No open intelligent-engine positions.</td></tr>';
     const cand=s.candidates||[];
-    $("intelligentCandidates").innerHTML=cand.length?'<tr><th>Stock</th><th>Price</th><th>Score</th><th>Setup</th><th>Time</th></tr>'+cand.map(p=>'<tr><td>'+safeCell(p.symbol)+'</td><td>'+fmt(p.price,2)+'</td><td>'+fmt(p.score,1)+'</td><td>'+safeCell(p.strategy)+'</td><td>'+safeCell(p.timestamp||"—")+'</td></tr>').join(""):'<tr><td class="muted">No qualifying setups yet. Waiting for completed candles.</td></tr>';
+    $("intelligentCandidates").innerHTML=cand.length?'<tr><th>Stock</th><th>Price</th><th>Score</th><th>Setup</th><th>Decision</th><th>Time</th></tr>'+cand.map(p=>'<tr><td>'+safeCell(p.symbol)+'</td><td>'+fmt(p.price,2)+'</td><td>'+fmt(p.score,1)+'</td><td>'+safeCell(p.strategy)+'</td><td>'+safeCell(p.decision||"shortlisted")+'</td><td>'+safeCell(p.timestamp||"—")+'</td></tr>').join(""):'<tr><td class="muted">No qualifying setups yet. The scanner is still checking all available stocks; see progress and recent activity above.</td></tr>';
+    const activity=diag.activity||[];
+    $("intelligentActivity").innerHTML=activity.length?'<tr><th>Time</th><th>Stock</th><th>Stage</th><th>Reason / setup</th><th>Score</th></tr>'+activity.map(a=>'<tr><td>'+safeCell((a.timestamp||"").replace("T"," ").slice(0,19))+'</td><td>'+safeCell(a.symbol)+'</td><td>'+safeCell(a.stage)+'</td><td>'+safeCell(a.reason||"—")+'</td><td>'+fmt(a.score,1)+'</td></tr>').join(""):'<tr><td class="muted">No scan activity recorded yet. Waiting for the next completed stock candles.</td></tr>';
     const trades=s.trades||[];
-    $("intelligentTrades").innerHTML=trades.length?'<tr><th>Closed</th><th>Stock</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Net P&amp;L</th><th>Setup</th><th>Reason</th></tr>'+trades.slice().reverse().map(t=>'<tr><td>'+safeCell(t.closed_at)+'</td><td>'+safeCell(t.symbol)+'</td><td>'+fmt(t.qty)+'</td><td>'+fmt(t.entry,2)+'</td><td>'+fmt(t.exit,2)+'</td><td class="'+cls(t.net_pnl)+'">₹'+fmt(t.net_pnl,2)+'</td><td>'+safeCell(t.strategy)+'</td><td>'+safeCell(t.exit_reason)+'</td></tr>').join(""):'<tr><td class="muted">No closed trades yet.</td></tr>';
+    $("intelligentTrades").innerHTML=trades.length?'<tr><th>Closed</th><th>Stock</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Gross P&amp;L</th><th>Charges</th><th>Net P&amp;L</th><th>Setup</th><th>Reason</th></tr>'+trades.slice().reverse().map(t=>'<tr><td>'+safeCell(t.closed_at)+'</td><td>'+safeCell(t.symbol)+'</td><td>'+fmt(t.qty)+'</td><td>'+fmt(t.entry,2)+'</td><td>'+fmt(t.exit,2)+'</td><td class="'+cls(t.gross_pnl)+'">₹'+fmt(t.gross_pnl,2)+'</td><td>₹'+fmt(t.charges_est,2)+'</td><td class="'+cls(t.net_pnl)+'">₹'+fmt(t.net_pnl,2)+'</td><td>'+safeCell(t.strategy)+'</td><td>'+safeCell(t.exit_reason)+'</td></tr>').join(""):'<tr><td class="muted">No closed trades yet.</td></tr>';
+    const ad = s.adaptive || {};
+    const md = s.market_regime_detail || {};
+    $("adaptiveEngineStatus").textContent = ["Regime: " + (s.market_regime || "unknown"), "Index: " + (md.index || "—"), "ADX: " + fmt(md.adx, 1), "ATR%: " + fmt(md.atr_pct, 3), "Entry threshold: " + fmt(ad.entry_threshold, 0), "Preferred setup: " + (ad.preferred_strategy || "—"), "Minimum sample: " + fmt(ad.minimum_trades_before_learning) + " trades", "Risk limits adaptive: no"].join(" · ");
+    const perf = ad.performance || {};
+    const perfRows = Object.entries(perf).flatMap(([regime, strategies]) => Object.entries(strategies).map(([name, v]) => ({regime, name, ...v})));
+    $("adaptivePerformance").innerHTML = perfRows.length ? '<tr><th>Regime</th><th>Strategy</th><th>Trades</th><th>Win %</th><th>Net P&amp;L</th></tr>' + perfRows.map(v => '<tr><td>' + safeCell(v.regime) + '</td><td>' + safeCell(v.name) + '</td><td>' + fmt(v.trades) + '</td><td>' + (v.win_rate == null ? '—' : fmt(v.win_rate, 1) + '%') + '</td><td>₹' + fmt(v.net_pnl, 2) + '</td></tr>').join("") : '<tr><td class="muted">Learning begins after adaptive-engine paper trades close.</td></tr>';
+    const ai=s.ai_advisor||{};
+    $("geminiAdvisorStatus").textContent = ai.configured
+      ? "Google Gemini · "+(ai.model||"default model")+" · "+ai.status+" · AI-ASSISTED PAPER REVIEW · submitted "+fmt(ai.submitted)+" · completed "+fmt(ai.completed)+" · queued "+fmt(ai.queued)+" · today "+fmt(ai.daily_requests)+"/"+fmt(ai.daily_limit)+" calls · timeouts "+fmt(ai.timeouts)+" · errors "+fmt(ai.errors)+(ai.last_error ? " · Last error: "+ai.last_error : "")
+      : "Google Gemini selected · awaiting GEMINI_API_KEY server environment variable · no AI calls are being made yet. The paper engine continues normally.";
+    const aiRows=ai.recent||[];
+    $("geminiAdvisorTable").innerHTML=aiRows.length
+      ? '<tr><th>Analysed</th><th>Stock</th><th>Setup</th><th>AI verdict</th><th>Confidence</th><th>Review mode</th><th>Score adj.</th><th>Reason</th></tr>'+aiRows.map(a=>'<tr><td>'+safeCell((a.analysed_at||"").replace("T"," ").slice(0,19))+'</td><td>'+safeCell(a.symbol)+'</td><td>'+safeCell(a.strategy)+'</td><td>'+safeCell(a.verdict)+'</td><td>'+fmt(a.confidence)+'%</td><td>'+safeCell(a.mode||'AI review')+'</td><td>'+fmt(a.score_adjustment)+'</td><td class="muted">'+safeCell((a.reasons||[]).join("; "))+'</td></tr>').join("")
+      : '<tr><td class="muted">'+(ai.configured?"Waiting for the next qualifying setup and Gemini response.":"Add GEMINI_API_KEY to enable Gemini assessments.")+'</td></tr>';
     const primary=await api("/api/status");
     $("intelligentComparison").textContent="Primary engine: "+(primary.session?.status||"unknown")+" · Primary realized P&L today ₹"+fmt(primary.daily_realized_pnl,2)+" · Intelligent cumulative realized P&L ₹"+fmt(s.realized_pnl,2)+" · Intelligent open positions "+pos.length+". Compare matching dates and starting capital; primary figure is daily while intelligent figure is cumulative.";
   } catch(e) { $("intelligentStatus").textContent="Unable to refresh intelligent engine: "+(e.message||e); }
 }
 
 loadConfig();
+loadKnowledge();
 initHistoryDates();
 pollIntelligent();
 setInterval(pollIntelligent, 5000);

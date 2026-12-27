@@ -9,7 +9,7 @@ from __future__ import annotations
 import csv
 import json
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List
 
@@ -31,7 +31,8 @@ class TradeJournal:
         self._reject_file = _LOG_DIR / f"rejections_{self.run_id}.jsonl"
         self._risk_file = _LOG_DIR / f"risk_events_{self.run_id}.jsonl"
         self._decision_file = _LOG_DIR / f"decisions_{self.run_id}.jsonl"
-        self._trade_header_written = self._trade_file.exists()
+        # An empty file is not a written CSV header; treat it as a fresh journal.
+        self._trade_header_written = self._trade_file.exists() and self._trade_file.stat().st_size > 0
 
     # ------------------------------------------------------------------
     def record_trade(self, trade: Trade) -> None:
@@ -50,7 +51,7 @@ class TradeJournal:
             writer.writerow(row)
 
     def _append_jsonl(self, path: Path, payload: Dict) -> None:
-        payload = {"ts": datetime.now().isoformat(), **payload}
+        payload = {"ts": datetime.now(timezone.utc).isoformat(), **payload}
         with path.open("a") as fh:
             fh.write(json.dumps(payload, default=str) + "\n")
 

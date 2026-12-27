@@ -8,12 +8,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from web.service import BotService
+from web import fo_lab, fo_auto
 
 _STATIC = Path(__file__).resolve().parent / "static"
 
@@ -56,6 +57,12 @@ class ScanReq(BaseModel):
 
 def create_app(service: BotService) -> FastAPI:
     app = FastAPI(title="Upstox Algo Bot Dashboard")
+
+    @app.on_event("startup")
+    def resume_saved_fo_auto_mode():
+        # Start recovery only after the web app is ready. If Upstox credentials
+        # arrive late, fo_auto retries without changing the user's saved choice.
+        fo_auto.resume_on_startup()
 
     @app.get("/")
     def index():
@@ -143,6 +150,17 @@ def create_app(service: BotService) -> FastAPI:
     def events(limit: int = 100):
         return service.events(limit)
 
+    @app.get("/api/knowledge/status")
+    def public_knowledge_status():
+        return service.public_knowledge_status()
+
+    @app.post("/api/knowledge/refresh")
+    def public_knowledge_refresh():
+        try:
+            return service.refresh_public_knowledge()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+
     # ---- independent intelligent paper engine ----
     @app.get("/api/intelligent/status")
     def intelligent_status():
@@ -165,6 +183,59 @@ def create_app(service: BotService) -> FastAPI:
         if result.get("ok"):
             return HTMLResponse("<h2>Upstox connected successfully.</h2><p>You can close this tab and return to the bot dashboard.</p>")
         return HTMLResponse(f"<h2>Upstox connection failed</h2><p>{result.get('error','Unknown error')}</p>",status_code=400)
+
+    # ---- isolated F&O paper lab (separate ledger; no broker order routes) ----
+    @app.get("/fo")
+    def fo_page():
+        return FileResponse(_STATIC / "fo.html")
+
+    @app.get("/api/fo/connection")
+    def fo_connection():
+        return fo_lab.connection()
+
+    @app.get("/api/fo/auto/status")
+    def fo_auto_status():
+        return fo_auto.status()
+
+    @app.post("/api/fo/auto/start")
+    def fo_auto_start():
+        try:
+            return fo_auto.start()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/fo/auto/stop")
+    def fo_auto_stop():
+        return fo_auto.stop()
+
+    @app.get("/api/fo/status")
+    def fo_status():
+        return fo_lab.status()
+
+    @app.get("/api/fo/refresh")
+    def fo_refresh():
+        return fo_lab.refresh_marks()
+
+    @app.get("/api/fo/chain")
+    def fo_chain(underlying: str = "NIFTY", expiry: str = "current_week"):
+        try:
+            return fo_lab.chain(underlying, expiry)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/fo/open")
+    def fo_open(body: Dict[str, Any]):
+        try:
+            return fo_lab.open_paper(body)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/fo/close")
+    def fo_close(body: Dict[str, Any]):
+        try:
+            return fo_lab.close_paper(body.get("position_id", ""))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     if _STATIC.exists():
         app.mount("/static", StaticFiles(directory=str(_STATIC)), name="static")

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Upstox Algo Bot — Dashboard</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261220-fo-tab-visible2" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
 </head>
 <body>
@@ -17,6 +17,8 @@
       <div class="tab" data-view="backtest">Backtest</div>
       <div class="tab" data-view="live">Paper Trading</div>
       <div class="tab" data-view="intelligent">Intelligent Engine</div>
+      <div class="tab" data-view="research">Market Research</div>
+      <a class="tab" href="/fo" style="text-decoration:none">F&amp;O Lab</a>
     </div>
   </header>
 
@@ -210,7 +212,7 @@
         <div id="killBox" style="margin-top:8px"></div>
       </div>
 
-      <div class="grid cols-4" style="margin-top:16px" id="liveMetrics"></div>
+      <div class="grid cols-5" style="margin-top:16px" id="liveMetrics"></div>
 
       <div class="card intelligence-card" style="margin-top:16px">
         <div class="section-heading"><div><h3>Trading intelligence</h3><p class="muted">What the engine scanned, evaluated, rejected, and traded.</p></div><span class="live-tag">PAPER ONLY</span></div>
@@ -240,8 +242,8 @@
         <div class="scroll"><table id="liveTrades"></table></div></div>
 
       <div class="card" style="margin-top:16px"><h3>Historical trade archive</h3>
-        <p class="muted">Showing DATAPATTNS historical trades only. Other symbols are excluded from this archive view; original execution journals remain preserved for audit and do not affect current P&amp;L or trading decisions.</p>
-        <button id="btnLoadTradeHistory" type="button">Show DATAPATTNS history</button>
+        <p class="muted">Showing all historical paper trades across every stock symbol. Original execution journals are preserved for audit.</p>
+        <button id="btnLoadTradeHistory" type="button">Show all historical trades</button>
         <span class="muted" id="tradeHistoryCount"></span>
         <div class="scroll" style="margin-top:10px"><table id="historicalTrades"><tr><td class="muted">Click the button to load the archive.</td></tr></table></div></div>
     </section>
@@ -251,18 +253,48 @@
       <div class="card intelligence-card">
         <div class="section-heading"><div><h3>Intelligent Paper Engine</h3><p class="muted">Independent NIFTY 500 multi-factor paper book. Shares live candles; separate capital, positions and persistent trade journal.</p></div><span class="live-tag">PAPER ONLY · NO REAL ORDERS</span></div>
         <div class="grid cols-4" id="intelligentMetrics"><div class="intel-tile slate"><strong>—</strong><span>Waiting for live feed</span></div></div>
-        <p class="muted" id="intelligentStatus" style="margin-top:12px">Waiting for the primary live market-data session to attach.</p>
+        <p class="muted" id="intelligentStatus" style="margin-top:12px">Waiting for the independent Upstox scanner to attach.</p>
+        <div class="card" style="margin-top:14px; padding:14px">
+          <div class="section-heading"><div><h3 style="margin:0">Live scan progress</h3><p class="muted" id="intelligentProgressText" style="margin:5px 0 0">Waiting for scan activity…</p></div><strong id="intelligentProgressPct">0%</strong></div>
+          <div class="progress" style="margin-top:12px"><div id="intelligentProgressBar"></div></div>
+          <div class="grid cols-4" id="intelligentScanMetrics" style="margin-top:12px"></div>
+          <p class="muted" id="intelligentLastAction" style="margin:10px 0 0">No scan events yet.</p>
+        </div>
       </div>
+      <div class="card" style="margin-top:16px"><h3>Recent intelligent scan activity</h3><p class="muted">Shows the latest stocks evaluated and whether they produced a setup, were filtered out, or opened a paper position.</p><div class="scroll"><table id="intelligentActivity"><tr><td class="muted">Waiting for scan activity…</td></tr></table></div></div>
       <div class="grid cols-2" style="margin-top:16px">
         <div class="card"><h3>Independent open positions</h3><div class="scroll"><table id="intelligentPositions"><tr><td class="muted">No positions.</td></tr></table></div></div>
         <div class="card"><h3>Highest-ranked setups</h3><div class="scroll"><table id="intelligentCandidates"><tr><td class="muted">Waiting for completed candles.</td></tr></table></div></div>
       </div>
+      <div class="card" hidden style="margin-top:16px"><h3>Adaptive engine · market regime & learning</h3><p class="muted">The engine identifies the broad-market regime and ranks eligible setups using regime-specific paper-trade outcomes. It needs at least 8 closed trades per strategy/regime before applying a bounded performance adjustment. Risk limits remain fixed.</p><p class="muted" id="adaptiveEngineStatus">Waiting for market data…</p><div class="scroll"><table id="adaptivePerformance"><tr><td class="muted">No adaptive performance history yet.</td></tr></table></div></div>\n      <div class="card" style="margin-top:16px"><h3>Gemini AI advisor · paper-entry review</h3><p class="muted">Gemini reviews candidates only after deterministic market, risk, sizing and cost checks. A high-confidence REJECT can veto a paper entry; approvals never bypass hard risk rules. Slow or unavailable AI fails open to the existing engine. Results are compared with closed paper trades. Free-tier requests may be used by Google to improve its products.</p><p class="muted" id="geminiAdvisorStatus">Checking Gemini API configuration…</p><div class="scroll"><table id="geminiAdvisorTable"><tr><td class="muted">No AI assessments yet.</td></tr></table></div></div>
       <div class="card" style="margin-top:16px"><h3>Intelligent engine trade history</h3><div class="scroll"><table id="intelligentTrades"><tr><td class="muted">No closed trades yet.</td></tr></table></div></div>
-      <div class="card" style="margin-top:16px"><h3>Performance comparison</h3><p class="muted">Compare the independent books over matching dates and capital. Primary engine figures remain in the Paper Trading tab; this panel shows the intelligent engine's separately persisted results.</p><div id="intelligentComparison" class="muted">Waiting for both engine snapshots.</div></div>
+      <div class="card" hidden style="margin-top:16px"><h3>Performance comparison</h3><p class="muted">Compare the independent books over matching dates and capital. Primary engine figures remain in the Paper Trading tab; this panel shows the intelligent engine's separately persisted results.</p><div id="intelligentComparison" class="muted">Waiting for both engine snapshots.</div></div>
+    </section>
+
+    <!-- Public market research and risk context -->
+    <section class="view" id="view-research">
+      <div class="card intelligence-card">
+        <div class="section-heading">
+          <div><h3>Public Market Research</h3><p class="muted">Public trading discussions and official SEBI references supplied as advisory context to Gemini. Community posts are unverified and are not trade signals.</p></div>
+          <button id="btnKnowledgeRefresh" type="button">Refresh research</button>
+        </div>
+        <div class="grid cols-4" id="knowledgeMetrics">
+          <div class="intel-tile slate"><strong>—</strong><span>Loading research status</span></div>
+        </div>
+        <p class="muted" id="knowledgeStatus" style="margin-top:12px">Loading public research status…</p>
+        <h3 style="margin-top:18px">Connected sources</h3>
+        <div id="knowledgeSources" class="muted">Loading sources…</div>
+        <h3 style="margin-top:18px">Official risk guidance</h3>
+        <div id="knowledgeLessons" class="muted">Loading official references…</div>
+        <h3 style="margin-top:18px">Recent public discussions</h3>
+        <p class="muted">These posts are context only. Tips, claimed profits, popularity and directional calls are not treated as evidence of a profitable setup.</p>
+        <div class="scroll" style="max-height:480px"><table id="knowledgeRecent"><tr><td class="muted">Loading recent items…</td></tr></table></div>
+        <p class="muted" id="knowledgeErrors" style="margin-top:12px"></p>
+      </div>
     </section>
   </main>
 
   <div class="toast" id="toast" style="display:none"></div>
-  <script src="/static/app.js?v=20261216-startup-progress1"></script>
+  <script src="/static/app.js?v=20261225-market-research1"></script>
 </body>
 </html>
