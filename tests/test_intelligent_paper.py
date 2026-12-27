@@ -245,7 +245,7 @@ def test_execution_stress_can_turn_small_winner_into_loss():
 def test_intelligence_entry_cutoff_leaves_time_before_squareoff():
     from datetime import time
     from engine.intelligent_paper import ENTRY_CUTOFF, SQUARE_OFF_TIME
-    assert ENTRY_CUTOFF == time(13, 45)
+    assert ENTRY_CUTOFF == time(13, 30)
     assert ENTRY_CUTOFF < SQUARE_OFF_TIME
 
 

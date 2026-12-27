@@ -391,11 +391,20 @@ class LiveOrchestrator:
             )
             if halt:
                 self.journal.record_risk_event("kill_switch", halt)
+                if self.cfg.mode is Mode.PAPER:
+                    self.journal.record_order({"action": "KILL_SWITCH", "symbol": "*", "reason": str(halt)})
                 self.notifier.send(f"KILL SWITCH: {halt}", level="ERROR")
                 self._flatten_all(ExitReason.KILL_SWITCH)
                 break
 
-            if self.cfg.intraday and is_square_off_time(now, self.cfg.execution.product.value):
+            paper_square_off = (
+                self.cfg.mode is Mode.PAPER
+                and now.time() >= datetime.strptime(self.cfg.session.square_off_time, "%H:%M").time()
+            )
+            if self.cfg.intraday and (
+                paper_square_off
+                or (self.cfg.mode is not Mode.PAPER and is_square_off_time(now, self.cfg.execution.product.value))
+            ):
                 logger.info("Square-off time reached.")
                 self._flatten_all(ExitReason.SQUARE_OFF)
                 break

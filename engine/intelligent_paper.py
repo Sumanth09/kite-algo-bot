@@ -20,7 +20,7 @@ MAX_COST_TO_RISK_RATIO = 0.25
 MIN_NET_REWARD_R = 1.5
 MIN_EXPECTED_NET_PROFIT = 150.0  # INR, after estimated round-trip charges
 ENTRY_START = time(9, 20)
-ENTRY_CUTOFF = time(13, 45)
+ENTRY_CUTOFF = time(13, 30)
 SQUARE_OFF_TIME = time(15, 10)
 MAX_DAILY_LOSS_FRACTION = 0.015
 DOWNTREND_MIN_EXCESS_RETURN = 3.0
@@ -464,7 +464,17 @@ class IntelligentPaperEngine:
                     exit_reason, exit_reference = intrabar_exit
                     self._close(symbol, exit_reference, now, exit_reason)
                 else:
-                    self._save()
+                    try:
+                        opened = datetime.fromisoformat(str(pos.get("opened_at")))
+                        held_minutes = (now - opened).total_seconds() / 60.0
+                    except (TypeError, ValueError):
+                        held_minutes = 0.0
+                    risk = self._num(pos.get("entry")) - self._num(pos.get("stop"))
+                    unrealized_r = (px - self._num(pos.get("entry"))) / risk if risk > 0 else 0.0
+                    if held_minutes >= 45.0 and unrealized_r < 0.5:
+                        self._close(symbol, px, now, "time_stop_45m_below_0.5R")
+                    else:
+                        self._save()
                 return
             # Existing positions are managed above; these guards block fresh entries only.
             if now.time() < ENTRY_START:
@@ -476,11 +486,11 @@ class IntelligentPaperEngine:
                 self._reject(symbol, "entry_cutoff_reached", regime)
                 return
             # Long-only cash-equity: high volatility is tradable only when the broad index confirms an uptrend.
-            index_bullish = (self._num(regime_detail.get("price")) > self._num(regime_detail.get("ema20")) > self._num(regime_detail.get("ema50")))
-            # In a confirmed index downtrend, allow only exceptional BUY-only leaders:
-            # positive stock return, >=3pp outperformance, persistent strength, multi-bar confirmation and index recovery.
-            regime_allowed = regime in ("uptrend", "range", "high_volatility") or downtrend_rs
-            trade_regime_allowed = regime != "high_volatility" or index_bullish
+            index_bullish = (self._num(regime_detail.get("price")) > self._num(regime_detail.get("ema20")) > self._num(regime_detail.get("ema50")) and self._num(regime_detail.get("adx")) >= 20.0)
+            rs_aligned = relative_strength_pct is not None and relative_strength_pct >= 0.0
+            regime_allowed = ((regime in ("uptrend","high_volatility") and index_bullish and rs_aligned)
+                              or (regime == "range" and self._num(regime_detail.get("adx")) >= 18.0 and rs_aligned))
+            trade_regime_allowed = regime_allowed
             if self.last_entry_day.get(symbol) == day:
                 self._reject(symbol, "already_attempted_today", regime)
                 return
@@ -527,18 +537,15 @@ class IntelligentPaperEngine:
                 open_px > 0 and px > open_px and px > previous_candle_high
                 and rsi >= 30 and rsi <= 42 and rsi > previous_rsi + 1.0
             )
-            reversion = regime == "range" and bullish_reversal and relvol >= 1.25
+            reversion = regime == "range" and self._num(regime_detail.get("adx")) >= 18.0 and rs_aligned and bullish_reversal and relvol >= 1.25
             if regime in ("uptrend", "high_volatility"):
                 # Volatile sessions require stronger confirmation and retain the same hard risk limits.
                 base = 68 if regime == "high_volatility" else 63
                 raw_scores = {"momentum_breakout": base if breakout else 0,
                               "trend_pullback": (base - 3) if pullback else 0,
                               "trend_continuation": (base - 6) if trend else 0}
-            elif regime == "downtrend" and downtrend_rs:
-                raw_scores = {"relative_strength_leader": 72}
             else:
-                raw_scores = {"range_reversion": 63 if reversion else 0,
-                              "trend_pullback": 48 if pullback else 0}
+                raw_scores = {"range_reversion": 63 if reversion else 0}
             volume_bonus = min(8, max(0, (relvol - 1) * 6))
             trend_gap_pct = max(0.0, (ema20 - ema50) / max(px, 0.01) * 100)
             trend_bonus = min(4.0, trend_gap_pct * 4.0)
@@ -559,6 +566,14 @@ class IntelligentPaperEngine:
                 self._note_activity(symbol, "Scanned", "no_qualifying_setup")
                 return
             self.setups_seen += 1
+            # Deterministic stretch checks run before GeminiAdvisor and cannot be overridden.
+            extension_reference = prev_high if breakout else ema20
+            extension_atr = (px - extension_reference) / atr if atr > 0 else float("inf")
+            if (rsi > 75 and not pullback) or extension_atr > 0.35:
+                why = "rsi_over_75_without_pullback" if rsi > 75 and not pullback else "entry_extended_more_than_0.35_atr"
+                self._reject(symbol, why, regime)
+                self._note_activity(symbol, "Rejected", why)
+                return
             entry_features = {
                 "relative_volume": round(relvol, 3),
                 "relative_strength_vs_index_pct": round(relative_strength_pct, 3) if relative_strength_pct is not None else 0.0,
@@ -695,6 +710,13 @@ class IntelligentPaperEngine:
                 "expected_net_profit": round(cost_metrics["expected_net_profit"], 2),
                 "minimum_expected_net_profit": MIN_EXPECTED_NET_PROFIT,
             })
+            expected_friction = estimated_total_charges + (entry + target) * qty * SLIPPAGE
+            expected_gross = (target - entry) * qty
+            from strategies.quality import gross_target_covers_friction
+            if not gross_target_covers_friction(expected_gross, expected_friction):
+                self._reject(symbol, "planned_gross_below_3x_charges_and_slippage", regime, score)
+                candidate_row["decision"] = "rejected_thin_expected_move"
+                return
             if cost_metrics["expected_net_profit"] < MIN_EXPECTED_NET_PROFIT:
                 self._reject(symbol, "expected_net_profit_below_minimum", regime, score)
                 self.last_rejection.update({
@@ -729,14 +751,7 @@ class IntelligentPaperEngine:
                 "expected_net_profit_inr": round(cost_metrics["expected_net_profit"], 2),
                 "minimum_expected_net_profit_inr": MIN_EXPECTED_NET_PROFIT,
             }
-            # Prevent late momentum chasing even if Gemini's review is delayed or unavailable.
-            # This is a setup-quality gate, not a symbol blocklist.
-            rsi_now = float(entry_features.get("rsi14", 0) or 0)
-            if rsi_now >= float(os.getenv("INTELLIGENCE_MAX_ENTRY_RSI", "78")) and breakout and not pullback:
-                self._reject(symbol, "overbought_breakout_without_pullback", regime, score)
-                candidate_row["decision"] = "rejected_late_overbought_breakout"
-                candidate_row["ai_block_reason"] = "RSI at/above entry ceiling without pullback confirmation"
-                return
+            # RSI and extension checks above run before Gemini review.
             ai_timeout = float(os.getenv("GEMINI_REVIEW_TIMEOUT_SECONDS", "12"))
             ai_review = self.ai_advisor.review(candidate_payload, timeout=ai_timeout)
             # Gemini is shadow-only: its opinion is recorded but never changes

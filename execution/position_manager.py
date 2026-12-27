@@ -12,7 +12,7 @@ give-back) behind the extreme, never loosening.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, time
 from typing import Dict, List, Optional
 
 from utils.helpers import round_to_tick
@@ -33,6 +33,8 @@ def build_position_manager(cfg) -> "PositionManager":
         return PositionManager(
             max_holding_bars=60, trail_trigger_r=1.0, trail_give_back_r=0.7,
             product=cfg.execution.product.value, intraday=True,
+            paper_mode=getattr(cfg.mode, "value", cfg.mode) == "paper",
+            square_off_time=cfg.session.square_off_time,
         )
     return PositionManager(
         max_holding_bars=cfg.swing.max_hold_days,
@@ -50,6 +52,8 @@ class PositionManager:
         trail_give_back_r: float = 0.7,
         product: str = "MIS",
         intraday: bool = True,
+        paper_mode: bool = False,
+        square_off_time: str = "15:10",
     ):
         self.max_holding_bars = max_holding_bars
         self.trail_trigger_r = trail_trigger_r
@@ -57,6 +61,8 @@ class PositionManager:
         self.product = product
         # Swing (intraday=False) positions carry overnight — no session square-off.
         self.intraday = intraday
+        self.paper_mode = paper_mode
+        self.square_off_time = time.fromisoformat(square_off_time)
         self._positions: Dict[str, Position] = {}
         self._bars_held: Dict[str, int] = {}
 
@@ -137,7 +143,20 @@ class PositionManager:
             if price <= pos.target:
                 return ExitReason.TARGET
 
-        if self.intraday and is_square_off_time(now, self.product):
+        if self.intraday and self.paper_mode:
+            try:
+                held_minutes = (now - pos.entry_time).total_seconds() / 60.0
+                initial_risk = abs(pos.entry_price - pos.stop_loss)
+                unrealized_r = ((price - pos.entry_price) / initial_risk
+                                if pos.side is Side.BUY and initial_risk > 0 else 0.0)
+                if held_minutes >= 45.0 and unrealized_r < 0.5:
+                    return ExitReason.TIME_STOP
+            except (TypeError, ValueError):
+                pass
+        if self.intraday and (
+            (self.paper_mode and now.time() >= self.square_off_time)
+            or (not self.paper_mode and is_square_off_time(now, self.product))
+        ):
             return ExitReason.SQUARE_OFF
         if self._bars_held.get(pos.symbol, 0) >= self.max_holding_bars:
             return ExitReason.TIME_STOP

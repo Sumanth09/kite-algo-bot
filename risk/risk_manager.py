@@ -238,6 +238,6 @@ class RiskManager:
             return False
         if not self.cfg.intraday:
             return True
-        cutoff = self.cfg.session.no_new_trades_after
+        cutoff = "13:30" if getattr(self.cfg.mode, "value", self.cfg.mode) == "paper" else self.cfg.session.no_new_trades_after
         hh, mm = (int(x) for x in cutoff.split(":"))
-        return now.time() <= datetime(now.year, now.month, now.day, hh, mm).time()
+        return now.time() < datetime(now.year, now.month, now.day, hh, mm).time()
