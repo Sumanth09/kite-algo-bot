@@ -1,9 +1,9 @@
-"""Indian brokerage & statutory charges model (Zerodha-style).
+"""Upstox brokerage and Indian statutory charges for NSE equity.
 
-Approximates the real cost stack so backtests aren't optimistic:
-  * Brokerage: 0 for equity delivery, min(0.03%, ₹20) per order for intraday.
-  * STT, exchange txn charges, SEBI, stamp duty, GST on (brokerage+txn).
-Rates change via regulation — keep these updated from the official schedule.
+Uses the published Upstox intraday schedule: ₹20 per executed order or
+0.1% of turnover, whichever is lower; NSE equity transaction charges from
+1 March 2026; STT, SEBI, stamp duty and GST. Refresh rates when the official
+schedule changes. These are estimates, not a broker contract note.
 """
 from __future__ import annotations
 
@@ -14,11 +14,11 @@ from utils.types import ProductType, Side
 
 @dataclass
 class ChargeConfig:
-    intraday_brokerage_pct: float = 0.03      # % of turnover, capped
+    intraday_brokerage_pct: float = 0.1       # Upstox: % of turnover, capped
     brokerage_cap: float = 20.0               # ₹ per executed order
     stt_intraday_sell_pct: float = 0.025      # STT on sell side (intraday)
     stt_delivery_pct: float = 0.1             # STT both sides (delivery)
-    exch_txn_pct: float = 0.00297             # NSE equity
+    exch_txn_pct: float = 0.00307             # NSE equity from 1 Mar 2026
     sebi_pct: float = 0.0001
     stamp_buy_pct: float = 0.003              # intraday stamp (buy side)
     gst_pct: float = 18.0                     # on brokerage + txn charges
@@ -50,5 +50,5 @@ class ChargesModel:
         exch = turnover * self.cfg.exch_txn_pct / 100.0
         sebi = turnover * self.cfg.sebi_pct / 100.0
         stamp = buy_turnover * self.cfg.stamp_buy_pct / 100.0
-        gst = (brokerage + exch + sebi) * self.cfg.gst_pct / 100.0
+        gst = (brokerage + exch) * self.cfg.gst_pct / 100.0
         return round(brokerage + stt + exch + sebi + stamp + gst, 2)

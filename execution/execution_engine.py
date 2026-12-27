@@ -39,6 +39,13 @@ class ExecutionEngine:
 
     def open_position(self, signal: Signal, quantity: int) -> Optional[Position]:
         """Place entry + protective stop. Returns Position on confirmed fill."""
+        # Final fail-closed guard, even if RiskManager was bypassed.
+        if signal.side is Side.BUY and not (signal.stop_loss < signal.entry_price < signal.target):
+            logger.error("Refusing BUY %s with invalid stop/entry/target geometry", signal.symbol)
+            return None
+        if signal.side is Side.SELL and not (signal.target < signal.entry_price < signal.stop_loss):
+            logger.error("Refusing SELL %s with invalid target/entry/stop geometry", signal.symbol)
+            return None
         tick = self.instruments.tick_size(signal.symbol)
         entry_type = (
             OrderType.LIMIT if self.cfg.entry_order_type.upper() == "LIMIT"
@@ -77,6 +84,7 @@ class ExecutionEngine:
             entry_time=signal.timestamp,
             entry_order_id=filled.order_id,
             current_price=fill_price,
+            score=float(signal.score),
         )
         self._place_protective_stop(pos)
         logger.info(

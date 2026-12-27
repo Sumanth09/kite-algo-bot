@@ -153,6 +153,7 @@ class Position:
     sl_order_id: Optional[str] = None
     # Live state
     current_price: float = 0.0
+    score: float = 0.0           # entry decision score, retained in the closed-trade journal
     highest_price: float = 0.0   # for trailing longs
     lowest_price: float = 1e18   # for trailing shorts
     trailing_stop: Optional[float] = None

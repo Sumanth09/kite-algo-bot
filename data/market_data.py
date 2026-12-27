@@ -39,9 +39,14 @@ class CandleAggregator:
         self._cur: Optional[dict] = None
 
     def _bucket(self, ts: datetime) -> datetime:
-        epoch = int(ts.timestamp())
+        # All candle timestamps are stored as naive IST. Never rely on the
+        # container's local timezone (Bot-Hosting may run in UTC/EET).
+        from zoneinfo import ZoneInfo
+        ist = ZoneInfo("Asia/Kolkata")
+        aware_ts = ts.replace(tzinfo=ist) if ts.tzinfo is None else ts.astimezone(ist)
+        epoch = int(aware_ts.timestamp())
         floored = epoch - (epoch % self.interval)
-        return datetime.fromtimestamp(floored)
+        return datetime.fromtimestamp(floored, ist).replace(tzinfo=None)
 
     def add_tick(self, price: float, volume: float, ts: datetime) -> Optional[dict]:
         """Add a tick; returns a completed bar dict when a bucket closes."""
@@ -104,6 +109,7 @@ class MarketDataEngine:
         self.unmapped_quote_rows = 0
         self.last_poll_rows = 0
         self.last_poll_at = None
+        self.last_poll_monotonic = None
         self.last_live_tick_at = None
         self.last_live_tick_symbol = None
 
@@ -237,6 +243,8 @@ class MarketDataEngine:
                 self.connected = successful_batches > 0 and not self._stop_event.is_set()
                 self.last_poll_rows = cycle_rows
                 self.last_poll_at = now.isoformat(timespec="seconds")
+                # Monotonic time avoids UTC/IST and naive/aware clock drift.
+                self.last_poll_monotonic = time.monotonic()
                 if failed_batches:
                     logger.warning("Upstox quote polling cycle: %d/%d batches succeeded.",
                                    successful_batches, len(batches))

@@ -7,7 +7,7 @@ gate passes; otherwise the setup is skipped and the reason is journalled.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -28,6 +28,7 @@ from utils.logger import get_logger
 from utils.types import ExitReason, Position, Signal, StrategyDecision, Trade
 
 logger = get_logger("pipeline")
+MIN_EXPECTED_NET_PROFIT = 150.0  # INR, after estimated round-trip charges and paper slippage
 
 
 class TradingPipeline:
@@ -73,10 +74,67 @@ class TradingPipeline:
         self.intelligence_on = decision_engine is not None
         self._strat_by_name = {s.name: s for s in strategies}
         self.strategy_diagnostics = {s.name: dict(bars_checked=0, no_signal=0, signals_generated=0, signals_allowed=0, signals_blocked=0, risk_rejections=0, entries_filled=0, errors=0) for s in strategies}
-        self.runtime_diagnostics = dict(bars_received=0, symbols_evaluated=0, time_blocked=0, kill_switch_blocked=0, position_blocked=0, cooldown_blocked=0, last_bar_at=None, last_symbol=None)
+        self.runtime_diagnostics = dict(bars_received=0, symbols_evaluated=0, time_blocked=0, kill_switch_blocked=0, feed_blocked=0, position_blocked=0, cooldown_blocked=0, last_bar_at=None, last_symbol=None)
         self._cooldown_cache_date = None
         self._cooldown_cache_signature = None
         self._cooldown_symbols = set()
+        self._active_cache_date = None
+        self._active_cache_signature = None
+        self._active_symbols = set()
+        self._daily_pnl_cache_date = None
+        self._daily_pnl_cache_signature = None
+        self._daily_pnl_cache_value = 0.0
+
+    def _daily_realized_net_pnl(self, now: datetime) -> float:
+        """Net realized P&L across all paper sessions today, respecting a reset marker.
+
+        Order-journal timestamps are written by the UTC host clock. The append-only
+        CLOSE event carries net P&L, so this guard survives a paper-session restart.
+        """
+        day = now.strftime("%Y%m%d")
+        log_dir = Path(__file__).resolve().parent.parent / "logs"
+        files = sorted(log_dir.glob(f"orders_{day}_*.jsonl"))
+        signature = tuple((p.name, p.stat().st_mtime_ns, p.stat().st_size) for p in files)
+        if day == self._daily_pnl_cache_date and signature == self._daily_pnl_cache_signature:
+            return self._daily_pnl_cache_value
+
+        reset_epoch = 0.0
+        marker = log_dir / f"paper_reset_{day}.json"
+        try:
+            if marker.exists():
+                reset_epoch = float(json.loads(marker.read_text()).get("reset_epoch", 0) or 0)
+        except (OSError, ValueError, TypeError):
+            logger.exception("Unable to read daily paper reset marker %s", marker)
+
+        total = 0.0
+        for path in files:
+            try:
+                with path.open() as fh:
+                    for line in fh:
+                        try:
+                            event = json.loads(line)
+                        except (json.JSONDecodeError, TypeError):
+                            continue
+                        if event.get("action") != "CLOSE":
+                            continue
+                        try:
+                            event_dt = datetime.fromisoformat(str(event.get("ts") or ""))
+                            if event_dt.tzinfo is None:
+                                event_dt = event_dt.replace(tzinfo=timezone.utc)
+                            if event_dt.strftime("%Y%m%d") != day:
+                                continue
+                            if reset_epoch and event_dt.timestamp() < reset_epoch:
+                                continue
+                            total += float(event.get("net_pnl", event.get("pnl", 0)) or 0)
+                        except (TypeError, ValueError, OverflowError):
+                            continue
+            except OSError:
+                logger.exception("Unable to read daily paper P&L journal %s", path)
+
+        self._daily_pnl_cache_date = day
+        self._daily_pnl_cache_signature = signature
+        self._daily_pnl_cache_value = round(total, 2)
+        return self._daily_pnl_cache_value
 
     def _daily_cooldown_symbols(self, now: datetime) -> set:
         """Symbols stopped out or forcibly closed by a kill switch today.
@@ -119,6 +177,49 @@ class TradingPipeline:
         self._cooldown_symbols = blocked
         return blocked
 
+    def _daily_active_symbols(self, now: datetime) -> set:
+        """Find symbols still open in ANY paper run today.
+
+        This prevents a restarted/overlapping paper session from opening a
+        second position while an earlier run still has an unmatched OPEN event.
+        Events are replayed in timestamp order across all run journals.
+        """
+        day = now.strftime("%Y%m%d")
+        log_dir = Path(__file__).resolve().parent.parent / "logs"
+        files = sorted(log_dir.glob(f"orders_{day}_*.jsonl"))
+        signature = tuple((p.name, p.stat().st_mtime_ns, p.stat().st_size) for p in files)
+        if day == self._active_cache_date and signature == self._active_cache_signature:
+            return self._active_symbols
+
+        active = set()
+        for path in files:
+            # Each journal belongs to one session. Reconcile OPEN/CLOSE events
+            # within that session first, then union the still-open symbols. A
+            # close in a newer run must never erase an older run's open position.
+            run_open = set()
+            try:
+                with path.open() as fh:
+                    for line in fh:
+                        try:
+                            event = json.loads(line)
+                        except (json.JSONDecodeError, TypeError):
+                            continue
+                        action = event.get("action")
+                        symbol = str(event.get("symbol", "")).upper()
+                        if not symbol:
+                            continue
+                        if action == "OPEN":
+                            run_open.add(symbol)
+                        elif action == "CLOSE":
+                            run_open.discard(symbol)
+            except OSError as exc:
+                logger.warning("Could not read active-position journal %s: %s", path, exc)
+            active.update(run_open)
+        self._active_cache_date = day
+        self._active_cache_signature = signature
+        self._active_symbols = active
+        return active
+
     def attach_intelligence(self, bundle) -> None:
         """Wire an IntelligenceBundle into an already-constructed pipeline."""
         self.event_intel = bundle.event_intel
@@ -131,7 +232,7 @@ class TradingPipeline:
 
     # ------------------------------------------------------------------
     def on_bar(self, symbol: str, ctx: StrategyContext, available_margin: float,
-               api_healthy: bool = True) -> None:
+               api_healthy: bool = True, feed_healthy: bool = True) -> None:
         """Evaluate one symbol on a freshly-closed bar."""
         self.runtime_diagnostics["bars_received"] += 1
         self.runtime_diagnostics["symbols_evaluated"] += 1
@@ -148,6 +249,20 @@ class TradingPipeline:
         if halt:
             self.runtime_diagnostics["kill_switch_blocked"] += 1
             return
+        # Session-local RiskManager state resets on a restart; enforce the daily
+        # net-loss cap against the append-only ledger across every paper session.
+        if self.cfg.intraday:
+            daily_net = self._daily_realized_net_pnl(ctx.now)
+            daily_limit = self.risk.state.starting_capital * self.risk.rk.max_daily_loss_pct / 100.0
+            if daily_net <= -daily_limit:
+                halt = self.risk._halt(
+                    f"Cross-session daily net loss ₹{abs(daily_net):.2f} >= ₹{daily_limit:.2f}"
+                )
+                self.runtime_diagnostics["kill_switch_blocked"] += 1
+                return
+        if not feed_healthy:
+            self.runtime_diagnostics["feed_blocked"] = self.runtime_diagnostics.get("feed_blocked", 0) + 1
+            return  # preserve positions; never open a trade on stale market data
 
         # 3) Session-time gate for *new* entries.
         if not self.risk.can_open_new(ctx.now):
@@ -156,6 +271,14 @@ class TradingPipeline:
         if self.positions.has(symbol):
             self.runtime_diagnostics["position_blocked"] += 1
             return  # one position per symbol (no averaging/pyramiding)
+        if symbol.upper() in self._daily_active_symbols(ctx.now):
+            self.runtime_diagnostics["position_blocked"] += 1
+            self.journal.record_skip(
+                symbol, "cross_session_position_guard",
+                "blocked: an earlier paper session has an unmatched open position in this symbol",
+            )
+            logger.warning("Blocked %s: an earlier paper session still has an open position.", symbol)
+            return
         if symbol.upper() in self._daily_cooldown_symbols(ctx.now):
             self.runtime_diagnostics["cooldown_blocked"] += 1
             self.journal.record_skip(
@@ -251,6 +374,10 @@ class TradingPipeline:
         Cash-equity paper mode is long-only: SELL signals are rejected as new
         entries. SELL remains valid only as the closing side of an existing BUY.
         """
+        if sig.side.value == "BUY" and not (sig.stop_loss < sig.entry_price < sig.target):
+            return StrategyDecision(strategy_name=strat.name, symbol=sig.symbol, base_signal=sig.side,
+                final_signal_score=0.0, trade_allowed=False,
+                rejection_reasons=["invalid BUY geometry: stop_loss < entry_price < target required"], signal=sig)
         if sig.side.value == "SELL":
             return StrategyDecision(
                 strategy_name=strat.name, symbol=sig.symbol, base_signal=sig.side,
@@ -258,6 +385,23 @@ class TradingPipeline:
                 rejection_reasons=["long-only mode: short-selling is disabled; SELL entry blocked"],
                 signal=sig,
             )
+
+        # Momentum/breakout entries need neutral alignment; VWAP pullbacks
+        # also need a floor after weak pullbacks passed during bearish sessions.
+        if strat.name in {"breakout", "orb", "gap_and_go", "vwap_pullback"} and ctx.market_context is not None:
+            default_regime_floor = 40.0 if strat.name == "vwap_pullback" else 50.0
+            min_regime = float(strat._p("min_market_regime_score", default_regime_floor))
+            regime_score = float(ctx.market_context.regime_score(sig.side, sig.symbol))
+            if regime_score < min_regime:
+                return StrategyDecision(
+                    strategy_name=strat.name, symbol=sig.symbol, base_signal=sig.side,
+                    final_signal_score=0.0, trade_allowed=False,
+                    rejection_reasons=[
+                        f"market regime alignment {regime_score:.1f} < {min_regime:.1f}; momentum entry blocked"
+                    ],
+                    signal=sig,
+                )
+
         technical = self.scorer.score(sig)
 
         # Legacy path: no intelligence wired -> technical-only decision.
@@ -322,6 +466,26 @@ class TradingPipeline:
             self.journal.record_skip(signal.symbol, signal.strategy, decision.reason, signal.score)
             return
 
+        # Reject uneconomic intraday trades before placing a paper order. Include
+        # both-leg charges and the paper broker's configured slippage estimate.
+        if self.cfg.intraday:
+            expected_gross = abs(signal.target - signal.entry_price) * decision.quantity
+            estimated_charges = self.charges.round_trip(
+                signal.entry_price, signal.target, decision.quantity,
+                self.cfg.execution.product,
+            )
+            slippage_fraction = float(getattr(self.execution.broker, "_slippage_pct", 0.0) or 0.0)
+            estimated_slippage = (abs(signal.entry_price) + abs(signal.target)) * decision.quantity * slippage_fraction
+            expected_net = expected_gross - estimated_charges - estimated_slippage
+            if expected_net < MIN_EXPECTED_NET_PROFIT:
+                stats["risk_rejections"] += 1
+                self.journal.record_skip(
+                    signal.symbol, signal.strategy,
+                    f"expected net profit ₹{expected_net:.2f} after charges/slippage is below ₹{MIN_EXPECTED_NET_PROFIT:.2f}",
+                    signal.score,
+                )
+                return
+
         signal.quantity = decision.quantity
         pos = self.execution.open_position(signal, decision.quantity)
         if pos is None:
@@ -377,15 +541,19 @@ class TradingPipeline:
             quantity=pos.quantity, entry_price=pos.entry_price,
             exit_price=pos.exit_price, entry_time=pos.entry_time,
             exit_time=pos.exit_time, stop_loss=pos.stop_loss, target=pos.target,
-            exit_reason=pos.exit_reason, score=0.0, pnl=gross, charges=charges,
+            exit_reason=pos.exit_reason, score=pos.score, pnl=gross, charges=charges,
         )
         self.trades.append(trade)
         self.journal.record_trade(trade)
         self.risk.record_trade_result(trade.net_pnl)
         self.positions.remove(pos.symbol)
         self.journal.record_order({
-            "action": "CLOSE", "symbol": pos.symbol, "price": pos.exit_price,
-            "reason": pos.exit_reason.value, "pnl": round(trade.net_pnl, 2),
+            "action": "CLOSE", "symbol": pos.symbol, "side": pos.side.value,
+            "qty": pos.quantity, "strategy": pos.strategy,
+            "entry": pos.entry_price, "entry_time": pos.entry_time.isoformat(),
+            "price": pos.exit_price, "reason": pos.exit_reason.value,
+            "gross_pnl": round(gross, 2), "charges_est": round(charges, 2),
+            "pnl": round(trade.net_pnl, 2), "net_pnl": round(trade.net_pnl, 2),
         })
         if self.notifier:
             self.notifier.send(

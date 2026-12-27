@@ -17,6 +17,7 @@ from __future__ import annotations
 import threading
 import time
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from typing import Dict, List, Optional
 
 import pandas as pd
@@ -70,6 +71,12 @@ class LiveOrchestrator:
         # poll freshness rather than the legacy websocket-connected flag.
         self._live_feed_started_at = time.monotonic()
         self._live_feed_stale_seconds = 120.0
+        # A single failed broker profile probe is transient until proven
+        # otherwise. Pause entries immediately; require 60s sustained failure
+        # before the broker-health kill switch is allowed to liquidate.
+        self._broker_health_failed_since = None
+        self._broker_health_failure_logged = False
+        self._broker_health_grace_seconds = 60.0
 
         self.broker: BrokerBase = self._build_broker()
         self.md = MarketDataEngine(cfg.bar_interval, self.instruments)
@@ -279,17 +286,42 @@ class LiveOrchestrator:
         """
         if self.data_feed != "live":
             return True
-        last_poll = getattr(self.md, "last_poll_at", None)
-        if not last_poll:
+        last_poll_mono = getattr(self.md, "last_poll_monotonic", None)
+        if last_poll_mono is None:
             return time.monotonic() - self._live_feed_started_at <= self._live_feed_stale_seconds
-        try:
-            from zoneinfo import ZoneInfo
-            stamp = datetime.fromisoformat(str(last_poll))
-            now = datetime.now(ZoneInfo("Asia/Kolkata")).replace(tzinfo=None)
-            age = (now - stamp).total_seconds()
-            return -5.0 <= age <= self._live_feed_stale_seconds
-        except (TypeError, ValueError):
-            return False
+        age = time.monotonic() - float(last_poll_mono)
+        # A completed HTTP poll with zero successful batches is not a healthy feed.
+        healthy = (bool(getattr(self.md, "connected", False))
+                   and 0.0 <= age <= self._live_feed_stale_seconds)
+        if not healthy and not getattr(self, "_feed_stale_logged", False):
+            logger.warning("Live market-data feed stale for %.1fs; pausing new entries without force-liquidating paper positions.", age)
+            self._feed_stale_logged = True
+        elif healthy and getattr(self, "_feed_stale_logged", False):
+            logger.info("Live market-data feed recovered; new-entry evaluation resumed.")
+            self._feed_stale_logged = False
+        return healthy
+
+    def _broker_health_state(self):
+        """Return (ready_for_new_entries, safe_from_transient_kill_switch)."""
+        if self.broker.healthy():
+            if self._broker_health_failed_since is not None:
+                logger.info("Broker/API health recovered; entry gate reopened.")
+            self._broker_health_failed_since = None
+            self._broker_health_failure_logged = False
+            return True, True
+
+        now = time.monotonic()
+        if self._broker_health_failed_since is None:
+            self._broker_health_failed_since = now
+        elapsed = now - self._broker_health_failed_since
+        if not self._broker_health_failure_logged:
+            reason = getattr(self.broker, "last_health_error", None) or "health endpoint unavailable"
+            logger.warning("Broker/API health probe failed (%s); pausing new entries and allowing %.0fs recovery grace.",
+                           reason, self._broker_health_grace_seconds)
+            self._broker_health_failure_logged = True
+        # A persistent outage beyond the grace window activates the existing
+        # broker/API kill switch. Portfolio loss/drawdown switches are unaffected.
+        return False, elapsed < self._broker_health_grace_seconds
 
     # ------------------------------------------------------------------
     def _handle_bar(self, symbol: str, bar: dict) -> None:
@@ -308,11 +340,13 @@ class LiveOrchestrator:
                 prev_close=self._prev_close.get(symbol),
             )
             margin = self.broker.available_margin()
-            # Paper execution broker health is independent of the live data
-            # connection. Validate the REST quote poller's freshness instead
-            # of the obsolete websocket flag.
-            healthy = self.broker.healthy() and self._live_feed_healthy()
-            self.pipeline.on_bar(symbol, ctx, margin, api_healthy=healthy)
+            # Keep broker/API health separate from quote-feed freshness.
+            # A stale feed pauses new entries; it must not force-close paper positions.
+            broker_ready, broker_kill_grace_ok = self._broker_health_state()
+            feed_healthy = self._live_feed_healthy()
+            self.pipeline.on_bar(symbol, ctx, margin,
+                                 api_healthy=broker_kill_grace_ok,
+                                 feed_healthy=(feed_healthy and broker_ready))
 
     # ------------------------------------------------------------------
     def run(self, poll_seconds: float = 5.0) -> None:
@@ -349,8 +383,11 @@ class LiveOrchestrator:
 
             open_pnl = self.pipeline.positions.total_unrealized(self._prices())
             feed_healthy = self._live_feed_healthy()
+            # Feed staleness pauses new entries; the kill switch handles broker
+            # failures and portfolio limits, not a temporary quote-feed gap.
+            _, broker_kill_grace_ok = self._broker_health_state()
             halt = self.pipeline.risk.check_kill_switches(
-                open_pnl, self.broker.healthy() and feed_healthy
+                open_pnl, broker_kill_grace_ok
             )
             if halt:
                 self.journal.record_risk_event("kill_switch", halt)
@@ -406,7 +443,15 @@ class LiveOrchestrator:
         }
 
     def _flatten_all(self, reason: ExitReason) -> None:
-        self.pipeline.force_flatten_all(self._prices(), datetime.now(), reason)
+        positions = self.pipeline.positions.open_positions()
+        now = datetime.now(ZoneInfo("Asia/Kolkata"))
+        # Match the timezone convention of the position's entry timestamp.
+        # Older journals mixed naive IST entries with UTC-naive shutdown exits.
+        if positions and positions[0].entry_time.tzinfo is None:
+            now = now.replace(tzinfo=None)
+        elif positions and positions[0].entry_time.tzinfo is not None:
+            now = now.astimezone(positions[0].entry_time.tzinfo)
+        self.pipeline.force_flatten_all(self._prices(), now, reason)
 
     def stop(self) -> None:
         self._running = False

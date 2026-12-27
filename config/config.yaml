@@ -12,7 +12,7 @@ risk:
   max_risk_per_trade_pct: 0.25
   max_daily_loss_pct: 1.5
   max_drawdown_pct: 6.0
-  max_open_positions: 2
+  max_open_positions: 4
   max_exposure_per_theme_pct: 40.0
   max_capital_deployed_pct: 80.0
   max_consecutive_losses: 3
@@ -53,6 +53,7 @@ strategies:
       min_rvol: 1.5
       atr_stop_mult: 1.0
       target_rr: 2.0
+      min_market_regime_score: 50
       use_events: true
       use_intermarket: true
       event_driven: false
@@ -85,6 +86,7 @@ strategies:
       min_rvol: 2.0
       atr_stop_mult: 1.0
       target_rr: 2.0
+      min_market_regime_score: 50
       use_events: true
       use_intermarket: true
       event_driven: true
@@ -117,6 +119,8 @@ strategies:
       min_rvol: 1.8
       atr_stop_mult: 1.2
       target_rr: 2.0
+      max_extension_atr: 0.35
+      min_market_regime_score: 50
       use_events: true
       use_intermarket: true
       event_driven: false
@@ -159,7 +163,7 @@ swing:
   trail_trigger_r: 1.0
   trail_give_back_r: 1.0
 events:
-  enabled: true
+  enabled: false
   sources:
   - csv
   - synthetic
@@ -209,12 +213,12 @@ decision:
     risk: 0.08
 strategies_enabled:
   orb: true
-  vwap_pullback: true
-  index_trend: true
-  gap_and_go: true
-  mean_reversion: true
+  vwap_pullback: false
+  index_trend: false
+  gap_and_go: false
+  mean_reversion: false
   atr_trend: true
-  breakout: true
+  breakout: false
   swing_pullback: true
   swing_breakout: true
   swing_momentum: true

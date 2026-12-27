@@ -83,3 +83,47 @@ def test_max_open_positions_gate():
                    product=ProductType.MIS, entry_time=datetime.now())
     d = rm.evaluate(make_signal(), [pos], 10_000_000)
     assert not d.approved and "open positions" in d.reason
+
+
+def test_position_size_shrinks_to_remaining_deployment_room():
+    from utils.types import Position, ProductType
+    rm = RiskManager(make_cfg(max_risk_per_trade_pct=1.0, max_capital_deployed_pct=20.0))
+    held = Position(symbol="HELD", side=Side.BUY, quantity=190, entry_price=100,
+                    stop_loss=99, target=103, strategy="x", product=ProductType.MIS,
+                    entry_time=datetime.now())
+    d = rm.evaluate(make_signal(entry=100, stop=99, target=103), [held], 10_000_000)
+    assert d.approved and d.quantity == 10
+    assert d.quantity * 100 + 190 * 100 <= 20_000
+
+
+def test_unknown_symbols_do_not_share_one_artificial_theme_cap():
+    from utils.types import Position, ProductType
+    rm = RiskManager(make_cfg(max_risk_per_trade_pct=1.0, max_exposure_per_theme_pct=10.0))
+    held = Position(symbol="UNKNOWN_A", side=Side.BUY, quantity=90, entry_price=100,
+                    stop_loss=99, target=103, strategy="x", product=ProductType.MIS,
+                    entry_time=datetime.now())
+    signal = Signal(symbol="UNKNOWN_B", side=Side.BUY, strategy="unit", entry_price=100,
+                    stop_loss=99, target=103, timestamp=datetime(2024, 1, 2, 10, 0))
+    d = rm.evaluate(signal, [held], 10_000_000)
+    assert d.approved
+
+
+def test_mapped_theme_cap_shrinks_quantity_to_remaining_room():
+    from utils.types import Position, ProductType
+    rm = RiskManager(make_cfg(max_risk_per_trade_pct=1.0, max_exposure_per_theme_pct=20.0))
+    held = Position(symbol="HDFCBANK", side=Side.BUY, quantity=190, entry_price=100,
+                    stop_loss=99, target=103, strategy="x", product=ProductType.MIS,
+                    entry_time=datetime.now())
+    signal = Signal(symbol="ICICIBANK", side=Side.BUY, strategy="unit", entry_price=100,
+                    stop_loss=99, target=103, timestamp=datetime(2024, 1, 2, 10, 0))
+    d = rm.evaluate(signal, [held], 10_000_000)
+    assert d.approved and d.quantity == 10
+    assert d.quantity * 100 + 190 * 100 <= 20_000
+
+
+@pytest.mark.parametrize("stop,target", [(101.0, 103.0), (100.0, 103.0), (99.0, 100.0)])
+def test_rejects_inverted_or_zero_width_buy_geometry(stop, target):
+    rm = RiskManager(make_cfg())
+    decision = rm.evaluate(make_signal(entry=100.0, stop=stop, target=target), [], 10_000_000)
+    assert not decision.approved
+    assert "invalid BUY geometry" in decision.reason

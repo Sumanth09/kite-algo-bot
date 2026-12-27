@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import copy
+import csv
 import os
 import threading
 import time
@@ -30,6 +31,7 @@ from utils.logger import get_logger
 from utils.types import Mode
 from data.history_store import HistoricalDataStore
 from engine.intelligent_paper import IntelligentPaperEngine
+from intelligence.public_market_knowledge import PublicTradingKnowledge
 
 logger = get_logger("web_service")
 
@@ -83,12 +85,19 @@ class BotService:
         self._scan_result: Optional[Dict[str, Any]] = None
         self._scan_error: Optional[str] = None
 
-        # Independent intelligent paper book. It only subscribes to the primary
-        # orchestrator's completed-candle callbacks; it never owns a market feed.
+        # Independent intelligent paper scanner: owns a read-only Upstox feed so it
+        # continues scanning the full universe even when the primary paper session stops.
         self._intelligent_engine = IntelligentPaperEngine()
-        self._intelligent_attached_md = None
+        self._public_knowledge = PublicTradingKnowledge()
+        self._knowledge_thread = threading.Thread(
+            target=self._public_knowledge_scheduler, name="public-market-knowledge", daemon=True
+        )
+        self._knowledge_thread.start()
+        self._intelligent_md = None
+        self._intelligent_scanner_state = {"mode":"independent_upstox", "status":"starting",
+            "subscribed_symbols":0, "seeded_symbols":0, "last_tick_at":None, "last_error":None}
         self._intelligent_attach_thread = threading.Thread(
-            target=self._intelligent_feed_scheduler, name="intelligent-paper-scheduler", daemon=True
+            target=self._intelligent_feed_scheduler, name="intelligent-paper-independent-feed", daemon=True
         )
         self._intelligent_attach_thread.start()
 
@@ -97,33 +106,172 @@ class BotService:
             target=self._auto_session_scheduler, name="daily-paper-scheduler", daemon=True
         )
         self._scheduler_thread.start()
+        self._upstox_auto_auth_state: Dict[str, Any] = {
+            "enabled": True, "status": "scheduled", "refresh_time": "08:45",
+            "last_refresh_date": None, "last_error": None,
+        }
+        self._upstox_auth_thread = threading.Thread(
+            target=self._auto_upstox_token_scheduler, name="upstox-totp-token-scheduler", daemon=True
+        )
+        self._upstox_auth_thread.start()
 
-    def _intelligent_feed_scheduler(self) -> None:
-        """Independently attach the second paper book to the shared live candle feed."""
+    def _auto_upstox_token_scheduler(self) -> None:
+        """Refresh Upstox once each NSE trading day before market hours; never rotate intraday."""
+        from utils.market_calendar import is_trading_day
+        marker = _ROOT / "data" / "upstox_token_refresh.json"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            saved = json.loads(marker.read_text()) if marker.exists() else {}
+            self._upstox_auto_auth_state["last_refresh_date"] = saved.get("date")
+        except Exception:
+            logger.warning("Unable to read Upstox token refresh marker; using safe pre-market window only.")
         while True:
             try:
-                orch = self._orch
-                if (orch is not None and self._session_meta.get("active")
-                        and self._session_meta.get("data_feed") == "live"
-                        and self._intelligent_attached_md is not orch.md):
-                    index_symbol = next((s for s in orch.cfg.index_symbols
-                                         if "NIFTY" in str(s).upper()), None)
-                    def on_completed_bar(symbol, bar, md=orch.md, idx=index_symbol):
-                        self._intelligent_engine.on_bar(symbol, bar, market_data=md, index_symbol=idx)
-                    orch.md.on_bar(on_completed_bar)
-                    self._intelligent_attached_md = orch.md
+                now = datetime.now(self._scheduler_tz)
+                today = now.date().isoformat()
+                if not is_trading_day(now.date()):
+                    self._upstox_auto_auth_state.update(status="waiting_for_trading_day", last_error=None)
+                elif self._upstox_auto_auth_state.get("last_refresh_date") == today:
+                    self._upstox_auto_auth_state.update(status="refreshed_today", last_error=None)
+                elif now.time() < clock_time(8, 45):
+                    self._upstox_auto_auth_state.update(status="scheduled", last_error=None)
+                elif clock_time(8, 45) <= now.time() <= clock_time(9, 5):
+                    try:
+                        from broker.auth_upstox import exchange_totp_token
+                        payload = exchange_totp_token()
+                        token = payload["access_token"]
+                        _write_env_var(_ROOT / ".env", "UPSTOX_ACCESS_TOKEN", token)
+                        os.environ["UPSTOX_ACCESS_TOKEN"] = token
+                        tmp = marker.with_suffix(".tmp")
+                        tmp.write_text(json.dumps({"date": today, "refreshed_at": now.isoformat(timespec="seconds")}))
+                        tmp.replace(marker)
+                        self._upstox_auto_auth_state.update(status="refreshed_today", last_refresh_date=today, last_error=None)
+                        logger.info("Upstox TOTP access token refreshed successfully before market open.")
+                    except Exception as exc:
+                        self._upstox_auto_auth_state.update(status="retrying", last_error=str(exc)[:240])
+                        logger.warning("Upstox automatic pre-market token refresh failed: %s", str(exc)[:240])
+                        threading.Event().wait(60)
+                        continue
+                else:
+                    self._upstox_auto_auth_state.update(status="missed_premarket_window",
+                        last_error="No token refresh attempted after 09:05 IST to avoid disrupting a live session.")
+            except Exception as exc:
+                logger.exception("Upstox token scheduler error")
+                self._upstox_auto_auth_state.update(status="error", last_error=str(exc)[:240])
+            threading.Event().wait(20)
+
+    def upstox_auto_auth_status(self) -> Dict[str, Any]:
+        return dict(self._upstox_auto_auth_state)
+
+    def _intelligent_feed_scheduler(self) -> None:
+        """Maintain a dedicated, read-only Upstox feed for the Intelligent NIFTY 500 scanner."""
+        while True:
+            try:
+                # Stop the dedicated scanner/feed after square-off; resume at 09:00 IST.
+                session_now = datetime.now(self._scheduler_tz)
+                if session_now.time() >= clock_time(15, 10) or session_now.time() < clock_time(9, 0):
+                    if session_now.time() >= clock_time(15, 10):
+                        self._intelligent_engine.square_off_all(session_now.replace(tzinfo=None))
+                    if self._intelligent_md is not None:
+                        try: self._intelligent_md.stop()
+                        except Exception: logger.exception("Unable to stop Intelligent feed after square-off")
+                        self._intelligent_md = None
+                    self._intelligent_engine.feed_attached = False
+                    self._intelligent_scanner_state.update(
+                        status="paused_after_squareoff" if session_now.time() >= clock_time(15, 10) else "waiting_for_market_open",
+                        subscribed_symbols=0, last_error=None)
+                    threading.Event().wait(30)
+                    continue
+                if self._intelligent_md is None:
+                    from data.instruments import InstrumentMaster
+                    from data.market_data import MarketDataEngine
+                    cfg = self.load_app_config("paper")
+                    token = (cfg.upstox_access_token or os.getenv("UPSTOX_ACCESS_TOKEN", "")).strip()
+                    if not token:
+                        self._intelligent_scanner_state.update(status="waiting_for_upstox", last_error="Upstox access token unavailable")
+                        self._intelligent_engine.feed_attached = False
+                        threading.Event().wait(15)
+                        continue
+                    symbols = list(dict.fromkeys(cfg.universe + cfg.index_symbols))
+                    instruments = InstrumentMaster()
+                    loaded = instruments.load_from_upstox(symbols)
+                    if loaded <= 0:
+                        raise RuntimeError("Upstox instrument master resolved no Intelligent scanner symbols")
+                    md = MarketDataEngine(cfg.bar_interval, instruments)
+                    md.register_symbols(symbols)
+                    cached = self._history_store.load_universe(symbols, cfg.bar_interval)
+                    seeded = 0
+                    for sym, frame in cached.items():
+                        if len(frame) >= 55:
+                            md.seed_history(sym, frame.tail(450))
+                            seeded += 1
+                    idx = next((s for s in cfg.index_symbols if "NIFTY" in str(s).upper()), None)
+                    def on_completed_bar(symbol, bar, feed=md, index_name=idx):
+                        self._intelligent_engine.on_bar(symbol, bar, market_data=feed, index_symbol=index_name)
+                    md.on_bar(on_completed_bar)
+                    md.start_live(token)
+                    self._intelligent_md = md
                     self._intelligent_engine.feed_attached = True
                     self._intelligent_engine.started_at = datetime.now().isoformat(timespec="seconds")
-                    logger.info("Intelligent paper engine attached to shared read-only live candle feed.")
-                elif self._intelligent_attached_md is not None and self._intelligent_attached_md is not getattr(orch, "md", None):
-                    self._intelligent_engine.feed_attached = False
-                    self._intelligent_attached_md = None
+                    self._intelligent_scanner_state.update(status="running", subscribed_symbols=len(md._token_symbol),
+                        universe_symbols=len(cfg.universe), seeded_symbols=seeded, last_error=None, universe="NIFTY 500")
+                    logger.info("Intelligent independent Upstox scanner started: %d symbols subscribed; %d seeded from cache.", len(md._token_symbol), seeded)
+                md = self._intelligent_md
+                fresh = bool(md and md.last_poll_at and md.connected)
+                self._intelligent_scanner_state.update(status="running" if fresh else "feed_stale",
+                    last_tick_at=md.last_live_tick_at if md else None,
+                    subscribed_symbols=len(md._token_symbol) if md else 0)
+                self._intelligent_engine.feed_attached = fresh
+                if not fresh and md and md.last_poll_at:
+                    self._intelligent_scanner_state["last_error"] = "Upstox quote polling is not currently fresh"
             except Exception as exc:  # noqa: BLE001
-                logger.exception("Intelligent paper feed attachment failed")
+                logger.exception("Intelligent independent feed failed")
+                self._intelligent_scanner_state.update(status="retrying", last_error=str(exc)[:300])
+                self._intelligent_engine.feed_attached = False
+                if self._intelligent_md is not None:
+                    try: self._intelligent_md.stop()
+                    except Exception: pass
+                    self._intelligent_md = None
+                threading.Event().wait(20)
+                continue
             threading.Event().wait(5)
 
+    def public_knowledge_status(self) -> Dict[str, Any]:
+        return self._public_knowledge.status()
+
+    def refresh_public_knowledge(self) -> Dict[str, Any]:
+        return self._public_knowledge.refresh()
+
+    def _public_knowledge_scheduler(self) -> None:
+        """Refresh public discussion RSS once daily after market close, off the trade path."""
+        while True:
+            try:
+                now = datetime.now(self._scheduler_tz)
+                last = self._public_knowledge.status().get("last_refresh")
+                last_date = str(last or "")[:10]
+                if now.time() >= clock_time(16, 0) and last_date != now.date().isoformat():
+                    result = self._public_knowledge.refresh()
+                    logger.info("Public market knowledge refreshed: %s community items", result.get("community_items", 0))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Public market knowledge refresh failed: %s", str(exc)[:240])
+            threading.Event().wait(300)
+
     def intelligent_status(self) -> Dict[str, Any]:
-        return self._intelligent_engine.status()
+        result = self._intelligent_engine.status()
+        result["public_market_knowledge"] = self._public_knowledge.status()
+        result["scanner"] = dict(self._intelligent_scanner_state)
+        diag = result.get("diagnostics", {})
+        total = int(self._intelligent_scanner_state.get("universe_symbols") or 0)
+        covered = int(diag.get("symbols_evaluated") or 0)
+        result["scan_progress"] = {"symbols_covered": covered, "symbols_total": total,
+            "coverage_pct": round(min(100.0, covered / total * 100), 1) if total else 0.0,
+            "bars_evaluated": int(diag.get("bars_evaluated") or 0),
+            "setups_seen": int(diag.get("setups_seen") or 0),
+            "rejected": int(diag.get("rejected_setups") or 0),
+            "no_setup": int(diag.get("no_setup_count") or 0),
+            "accepted_entries": int(diag.get("accepted_entries") or 0),
+            "last_symbol": diag.get("last_symbol")}
+        return result
 
     def intelligent_trades(self) -> List[Dict[str, Any]]:
         return list(reversed(self._intelligent_engine.trades[-200:]))
@@ -779,15 +927,15 @@ class BotService:
         """Return authenticated Upstox connection state without exposing credentials."""
         token = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
         if not token:
-            return {"connected": False, "message": "Upstox is not connected."}
+            return {"connected": False, "message": "Upstox is not connected.", "auto_auth": self.upstox_auto_auth_status()}
         try:
             from broker.upstox_client import UpstoxBroker
             profile = UpstoxBroker(token).profile()
             user = profile.get("user_name") or profile.get("user_id")
-            return {"connected": True, "user": user, "message": "Upstox is connected."}
+            return {"connected": True, "user": user, "message": "Upstox is connected.", "auto_auth": self.upstox_auto_auth_status()}
         except Exception as exc:
             logger.warning("Upstox connection status check failed: %s", exc)
-            return {"connected": False, "message": "Upstox is not connected. Reconnect to refresh authorization."}
+            return {"connected": False, "message": "Upstox is not connected. Automatic pre-market refresh will retry in its safe window.", "auto_auth": self.upstox_auto_auth_status()}
 
     def test_upstox(self) -> Dict[str, Any]:
         """Verify Upstox profile and quote connectivity without placing orders."""
@@ -829,6 +977,68 @@ class BotService:
                 reset_epoch = float(json.loads(reset_path.read_text()).get("reset_epoch", 0) or 0)
         except (OSError, ValueError, TypeError):
             logger.exception("Unable to read paper reset marker %s", reset_path)
+        # Completed-trade CSVs are the authoritative source: unlike OPEN/CLOSE
+        # order events, each row contains the immutable entry quantity, price,
+        # gross P&L, charges and net P&L. This also survives session restarts.
+        csv_paths = list(_LOG_DIR.rglob("trades_*.csv")) if all_days else list(_LOG_DIR.glob(f"trades_{day_key}_*.csv"))
+        csv_fields = ["symbol", "side", "strategy", "quantity", "entry_price", "exit_price",
+                      "entry_time", "exit_time", "stop_loss", "target", "exit_reason", "score",
+                      "pnl", "charges", "net_pnl", "return_pct"]
+        csv_completed: List[Dict[str, Any]] = []
+        for csv_path in sorted(csv_paths):
+            if csv_path.stem == "trades_backtest":
+                continue
+            try:
+                with csv_path.open(newline="", encoding="utf-8") as fh:
+                    raw_rows = list(csv.reader(fh))
+                if not raw_rows:
+                    continue
+                has_header = "symbol" in [str(x).strip() for x in raw_rows[0]]
+                fields = [str(x).strip() for x in raw_rows[0]] if has_header else csv_fields
+                data_rows = raw_rows[1:] if has_header else raw_rows
+                for values in data_rows:
+                    if not values:
+                        continue
+                    row = dict(zip(fields, values))
+                    try:
+                        exit_dt = datetime.fromisoformat(str(row.get("exit_time") or ""))
+                        entry_dt = datetime.fromisoformat(str(row.get("entry_time") or ""))
+                        if not all_days and exit_dt.strftime("%Y%m%d") != day_key:
+                            continue
+                        if reset_epoch and not include_pre_reset:
+                            compare_dt = exit_dt if exit_dt.tzinfo else exit_dt.replace(tzinfo=self._scheduler_tz)
+                            if compare_dt.timestamp() < reset_epoch:
+                                continue
+                        qty = int(float(row.get("quantity") or 0))
+                        entry_price = float(row.get("entry_price") or 0)
+                        exit_price = float(row.get("exit_price") or 0)
+                        gross = float(row.get("pnl") or 0)
+                        charges = float(row.get("charges") or 0)
+                        net_raw = row.get("net_pnl")
+                        net = float(net_raw) if net_raw not in (None, "") else gross - charges
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    csv_completed.append({
+                        "symbol": str(row.get("symbol") or ""),
+                        "side": str(row.get("side") or "BUY").upper(),
+                        "strategy": str(row.get("strategy") or ""),
+                        "qty": qty, "entry": entry_price, "exit": exit_price,
+                        "entry_time": str(row.get("entry_time") or ""),
+                        "exit_time": str(row.get("exit_time") or ""),
+                        "exit_reason": str(row.get("exit_reason") or ""),
+                        "gross_pnl": round(gross, 2), "charges_est": round(charges, 2),
+                        "net_pnl": round(net, 2),
+                        "return_pct": float(row.get("return_pct") or 0),
+                        "run_id": csv_path.stem.replace("trades_", "", 1),
+                        "trade_date": entry_dt.strftime("%Y%m%d"),
+                    })
+            except OSError:
+                logger.exception("Unable to read completed-trade CSV %s", csv_path)
+        if csv_completed:
+            csv_completed.sort(key=lambda row: row.get("exit_time", ""))
+            return csv_completed
+
+        # Fallback for legacy sessions that have order journals but no trade CSV.
         journal_paths = _LOG_DIR.glob("orders_*.jsonl") if all_days else _LOG_DIR.glob(f"orders_{day_key}_*.jsonl")
         # Archive only dated paper-session journals; exclude synthetic/backtest ledgers.
         journal_paths = [p for p in journal_paths if len(p.stem.split("_")) >= 3 and p.stem.split("_")[1].isdigit()]
@@ -858,16 +1068,24 @@ class BotService:
                         elif event.get("action") == "CLOSE":
                             queue = open_by_symbol.get(symbol) or []
                             entry = queue.pop(0) if queue else {}
+                            qty = int(entry.get("qty", 0) or 0)
+                            entry_price = float(entry.get("price", 0) or 0)
+                            exit_price = float(event.get("price", 0) or 0)
+                            side = str(entry.get("side", "BUY")).upper()
+                            gross = ((exit_price - entry_price) if side != "SELL" else (entry_price - exit_price)) * qty
+                            net = float(event.get("pnl", 0) or 0)
                             completed.append({
-                                "symbol": symbol, "side": entry.get("side", ""),
+                                "symbol": symbol, "side": side,
                                 "strategy": entry.get("strategy", ""),
-                                "qty": int(entry.get("qty", 0) or 0),
-                                "entry": float(entry.get("price", 0) or 0),
-                                "exit": float(event.get("price", 0) or 0),
+                                "qty": qty,
+                                "entry": entry_price,
+                                "exit": exit_price,
                                 "entry_time": entry.get("ts", ""),
                                 "exit_time": event.get("ts", ""),
                                 "exit_reason": event.get("reason", ""),
-                                "net_pnl": float(event.get("pnl", 0) or 0),
+                                "gross_pnl": round(gross, 2),
+                                "charges_est": round(max(0.0, gross - net), 2),
+                                "net_pnl": net,
                                 "return_pct": 0.0,
                                 "run_id": path.stem.replace("orders_", ""),
                                 "trade_date": path.stem.split("_")[1] if len(path.stem.split("_")) > 1 else "",
@@ -882,6 +1100,7 @@ class BotService:
     # ==================================================================
     def status(self) -> Dict[str, Any]:
         base = {
+            "public_market_knowledge": self._public_knowledge.status(),
             "session": {**self._session_meta, "starting": self._session_starting},
             "session_progress": dict(self._session_progress),
             "scheduler": {**self._scheduler_state,
@@ -891,7 +1110,16 @@ class BotService:
             "backtest": {"running": self._bt_running, "has_result": self._bt_result is not None},
         }
         daily_trades = self._daily_order_ledger()
+        daily_gross = round(sum(float(t.get("gross_pnl", 0) or 0) for t in daily_trades), 2)
+        daily_charges = round(sum(float(t.get("charges_est", 0) or 0) for t in daily_trades), 2)
         daily_realized = round(sum(float(t.get("net_pnl", 0) or 0) for t in daily_trades), 2)
+        daily_cfg = self.load_app_config("paper")
+        daily_loss_limit_pct = float(daily_cfg.risk.max_daily_loss_pct)
+        daily_loss_limit = float(daily_cfg.capital) * daily_loss_limit_pct / 100.0
+        daily_loss_halt_reason = (
+            f"Daily net loss ₹{abs(daily_realized):.2f} >= ₹{daily_loss_limit:.2f} ({daily_loss_limit_pct:.2f}%)"
+            if daily_realized <= -daily_loss_limit else None
+        )
         day_key = datetime.now(self._scheduler_tz).strftime("%Y%m%d")
         reset_path = _LOG_DIR / f"paper_reset_{day_key}.json"
         reset_epoch = 0.0
@@ -904,14 +1132,20 @@ class BotService:
                              if not reset_epoch or p.stat().st_mtime >= reset_epoch)
         base.update({
             "daily_realized_pnl": daily_realized,
+            "gross_pnl": daily_gross,
+            "estimated_charges": daily_charges,
+            "net_pnl": daily_realized,
             "daily_trades_count": len(daily_trades),
             "daily_session_count": daily_sessions,
+            "daily_loss_limit": round(daily_loss_limit, 2),
+            "daily_loss_limit_pct": daily_loss_limit_pct,
+            "daily_loss_halt_reason": daily_loss_halt_reason,
             "realized_pnl": daily_realized,
             "trades_count": len(daily_trades),
         })
         orch = self._orch
         if orch is None:
-            base.update({"equity": None, "positions": [], "kill_switch": None})
+            base.update({"equity": None, "positions": [], "kill_switch": daily_loss_halt_reason})
             return base
         try:
             positions = orch.pipeline.positions.open_positions()
@@ -930,7 +1164,7 @@ class BotService:
                 "daily_realized_pnl": daily_realized,
                 "daily_trades_count": len(daily_trades),
                 "daily_session_count": daily_sessions,
-                "kill_switch": orch.pipeline.risk.state.halt_reason if orch.pipeline.risk.state.halted else None,
+                "kill_switch": (orch.pipeline.risk.state.halt_reason if orch.pipeline.risk.state.halted else daily_loss_halt_reason),
                 "run_id": orch.journal.run_id,
                 "data": orch.data_status(),
                 "strategy_diagnostics": {k: dict(v) for k, v in orch.pipeline.strategy_diagnostics.items()},
@@ -944,10 +1178,8 @@ class BotService:
         return self._daily_order_ledger()
 
     def trade_history(self) -> List[Dict[str, Any]]:
-        # The user-facing archive is intentionally restricted to DATAPATTNS.
-        # Keep the original append-only order journals intact for auditability.
-        rows = self._daily_order_ledger(include_pre_reset=True, all_days=True)
-        return [row for row in rows if str(row.get("symbol", "")).upper() == "DATAPATTNS"]
+        # Show every symbol from every dated paper-session journal.
+        return self._daily_order_ledger(include_pre_reset=True, all_days=True)
 
     def decisions(self, limit: int = 60) -> List[Dict[str, Any]]:
         orch = self._orch
@@ -1038,10 +1270,13 @@ class BotService:
         for trade in trades:
             name = str(trade.get("strategy") or "unknown")
             stat = pnl_stats.setdefault(name, {"trades": 0, "wins": 0, "losses": 0,
+                                                "gross_pnl": 0.0, "estimated_charges": 0.0,
                                                 "net_pnl": 0.0, "gross_profit": 0.0,
                                                 "gross_loss": 0.0})
             pnl = float(trade.get("net_pnl") or 0)
             stat["trades"] += 1
+            stat["gross_pnl"] += float(trade.get("gross_pnl") or 0)
+            stat["estimated_charges"] += float(trade.get("charges_est") or 0)
             stat["net_pnl"] += pnl
             if pnl > 0:
                 stat["wins"] += 1
@@ -1060,6 +1295,8 @@ class BotService:
             strategies.append({
                 "strategy": name, **d, "trades": count,
                 "wins": int(p.get("wins", 0)), "losses": int(p.get("losses", 0)),
+                "gross_pnl": round(float(p.get("gross_pnl", 0)), 2),
+                "estimated_charges": round(float(p.get("estimated_charges", 0)), 2),
                 "net_pnl": round(float(p.get("net_pnl", 0)), 2),
                 "win_rate": round(100 * int(p.get("wins", 0)) / count, 1) if count else None,
                 "profit_factor": round(gp / gl, 2) if gl else (None if not gp else "∞"),

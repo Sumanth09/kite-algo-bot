@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime
+import os
 from typing import Dict, List, Optional
 
 from config.settings import AppConfig
@@ -109,7 +110,11 @@ class RiskManager:
         if dd_pct >= self.rk.max_drawdown_pct:
             return self._halt(f"Drawdown {dd_pct:.2f}% >= {self.rk.max_drawdown_pct}%")
 
-        if self.state.consecutive_losses >= self.rk.max_consecutive_losses:
+        # One-day operator override: bypass only the consecutive-loss breaker.
+        # Daily-loss, drawdown and broker/API protections remain active.
+        ignore_consecutive_loss_date = os.getenv("PAPER_IGNORE_CONSECUTIVE_LOSS_KILL_SWITCH_DATE", "").strip()
+        if (self.state.consecutive_losses >= self.rk.max_consecutive_losses
+                and ignore_consecutive_loss_date != date.today().isoformat()):
             return self._halt(
                 f"Consecutive losses {self.state.consecutive_losses} "
                 f">= {self.rk.max_consecutive_losses}"
@@ -141,6 +146,10 @@ class RiskManager:
             return RiskDecision(False, reason=f"halted: {self.state.halt_reason}")
 
         # --- structural gates ---
+        if signal.side.value == "BUY" and not (signal.stop_loss < signal.entry_price < signal.target):
+            return RiskDecision(False, reason="invalid BUY geometry: stop_loss < entry_price < target required")
+        if signal.side.value == "SELL" and not (signal.target < signal.entry_price < signal.stop_loss):
+            return RiskDecision(False, reason="invalid SELL geometry: target < entry_price < stop_loss required")
         if len(open_positions) >= self.rk.max_open_positions:
             return RiskDecision(False, reason="max open positions reached")
 
@@ -177,18 +186,22 @@ class RiskManager:
 
         deployed = sum(p.quantity * p.entry_price for p in open_positions)
         max_deploy = self.state.starting_capital * self.rk.max_capital_deployed_pct / 100.0
-        if deployed + notional > max_deploy:
+        deployment_room = max(0.0, max_deploy - deployed)
+        qty = min(qty, floor_to_lot(int(deployment_room / signal.entry_price), lot_size))
+        if qty <= 0:
             return RiskDecision(False, reason="capital deployment cap reached")
 
-        # --- theme / sector exposure gate ---
+        # Unmapped symbols are not one artificial sector; global limits still apply.
         theme = THEME_MAP.get(signal.symbol, "other")
-        theme_exposure = sum(
-            p.quantity * p.entry_price
-            for p in open_positions if THEME_MAP.get(p.symbol, "other") == theme
-        )
-        max_theme = self.state.starting_capital * self.rk.max_exposure_per_theme_pct / 100.0
-        if theme_exposure + notional > max_theme:
-            return RiskDecision(False, reason=f"theme '{theme}' exposure cap reached")
+        if theme != "other":
+            theme_exposure = sum(p.quantity * p.entry_price for p in open_positions
+                                 if THEME_MAP.get(p.symbol, "other") == theme)
+            max_theme = self.state.starting_capital * self.rk.max_exposure_per_theme_pct / 100.0
+            theme_room = max(0.0, max_theme - theme_exposure)
+            qty = min(qty, floor_to_lot(int(theme_room / signal.entry_price), lot_size))
+            if qty <= 0:
+                return RiskDecision(False, reason=f"theme '{theme}' exposure cap reached")
+        notional = qty * signal.entry_price
 
         return RiskDecision(
             approved=True,
