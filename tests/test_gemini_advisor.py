@@ -11,12 +11,12 @@ def test_advisor_waits_for_api_key(monkeypatch):
     assert advisor.status()["status"] == "awaiting_api_key"
 
 
-def test_advisor_status_is_shadow_only(monkeypatch):
+def test_advisor_status_reports_primary_directional_mode(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     advisor = GeminiAdvisor()
     status = advisor.status()
     assert status["provider"] == "Google Gemini"
-    assert status["mode"] == "AI_ASSISTED_PAPER_VETO"
+    assert status["mode"] == "GEMINI_PRIMARY_DIRECTIONAL_DECISION"
     assert status["configured"] is True
 
 
@@ -202,3 +202,26 @@ def test_dec24_indusindbk_caution_flags_veto_elevated_rsi_and_weak_adx():
     )
     assert result["high_risk_caution"] is True
     assert result["blocked"] is True
+
+
+
+def test_gemini_primary_gate_accepts_confident_rise_only():
+    result = GeminiAdvisor.directional_gate({"direction":"RISE","verdict":"APPROVE","confidence":78,"probabilities":{"rise":68,"fall":18,"sideways":14}})
+    assert result["approved"] is True and result["action"] == "BUY"
+
+
+def test_gemini_primary_gate_rejects_fall_for_long_only_cash():
+    result = GeminiAdvisor.directional_gate({"direction":"FALL","verdict":"APPROVE","confidence":90,"probabilities":{"rise":5,"fall":85,"sideways":10}})
+    assert result["approved"] is False and result["action"] == "SELL"
+    assert result["reason"] == "gemini_bearish_no_long_entry"
+
+
+def test_gemini_primary_gate_waits_on_sideways_or_low_confidence():
+    side = GeminiAdvisor.directional_gate({"direction":"SIDEWAYS","verdict":"CAUTION","confidence":90,"probabilities":{"rise":20,"fall":20,"sideways":60}})
+    weak = GeminiAdvisor.directional_gate({"direction":"RISE","verdict":"APPROVE","confidence":58,"probabilities":{"rise":75,"fall":15,"sideways":10}})
+    assert not side["approved"] and not weak["approved"] and weak["action"] == "WAIT"
+
+
+def test_gemini_primary_gate_fails_closed_when_review_missing():
+    result = GeminiAdvisor.directional_gate(None)
+    assert not result["approved"] and result["reason"] == "gemini_review_unavailable"
