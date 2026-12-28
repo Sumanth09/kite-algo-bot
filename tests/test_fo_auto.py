@@ -131,3 +131,37 @@ def test_candles_refuse_stale_history_when_intraday_is_empty(monkeypatch):
 def test_flat_scanner_waits_for_next_five_minute_bar():
     at = datetime(2026, 12, 28, 10, 7, 43, tzinfo=fo_auto.TZ)
     assert fo_auto._seconds_until_next_5m_bar(at) == 138
+
+
+def _direction_checks(side):
+    if side == "PE":
+        return {
+            "5m EMA bearish": True, "15m EMA bearish": True,
+            "latest candle falling": True, "futures price below VWAP": True,
+        }
+    return {
+        "5m EMA bullish": True, "15m EMA bullish": True,
+        "latest candle rising": True, "futures price above VWAP": True,
+    }
+
+
+def test_f_and_o_rejects_exhausted_bearish_rsi_even_with_high_score():
+    checks = _direction_checks("PE")
+    assert fo_auto._entry_direction(checks, {}, 0, 100, 32.4, -0.001) is None
+
+
+def test_f_and_o_accepts_confirmed_bearish_setup_inside_rsi_band():
+    checks = _direction_checks("PE")
+    assert fo_auto._entry_direction({}, checks, 0, 100, 42.0, -0.001) == "PE"
+
+
+def test_f_and_o_requires_candle_confirmation_and_rejects_overbought_call():
+    ce = _direction_checks("CE")
+    ce["latest candle rising"] = False
+    assert fo_auto._entry_direction(ce, {}, 100, 0, 55.0, 0.001) is None
+    ce["latest candle rising"] = True
+    assert fo_auto._entry_direction(ce, {}, 100, 0, 68.0, 0.001) is None
+
+
+def test_f_and_o_premium_stop_is_tighter_than_previous_loss_guard():
+    assert fo_auto.STOP_PCT == 0.25
