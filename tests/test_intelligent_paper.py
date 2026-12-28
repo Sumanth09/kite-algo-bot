@@ -254,3 +254,13 @@ def test_intelligent_and_shared_upstox_fee_models_match():
     expected = ChargesModel().round_trip(100.0, 101.0, 500)
     actual = upstox_intraday_charges(100.0, 101.0, 500)
     assert abs(actual - expected) <= 0.01
+
+
+def test_intelligence_never_bridges_score_threshold_with_gemini_review_band():
+    from engine.intelligent_paper import passes_deterministic_score_gate
+
+    assert not passes_deterministic_score_gate(63.6, 65.0)
+    assert not passes_deterministic_score_gate(64.99, 65.0)
+    assert passes_deterministic_score_gate(65.0, 65.0)
+    assert passes_deterministic_score_gate(68.9, 65.0)
+    assert not passes_deterministic_score_gate(None, 65.0)
