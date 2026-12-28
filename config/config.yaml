@@ -58,7 +58,7 @@ strategies:
       use_intermarket: true
       event_driven: false
   vwap_pullback:
-    enabled: false
+    enabled: true
     params:
       trend_ema: 20
       atr_stop_mult: 1.2
@@ -113,7 +113,7 @@ strategies:
       use_intermarket: true
       event_driven: false
   breakout:
-    enabled: false
+    enabled: true
     params:
       lookback: 20
       min_rvol: 1.8
@@ -213,12 +213,12 @@ decision:
     risk: 0.08
 strategies_enabled:
   orb: false
-  vwap_pullback: false
+  vwap_pullback: true
   index_trend: false
   gap_and_go: false
   mean_reversion: false
   atr_trend: true
-  breakout: false
+  breakout: true
   swing_pullback: false
   swing_breakout: false
   swing_momentum: false
