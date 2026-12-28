@@ -60,10 +60,14 @@ def test_intraday_time_stop_leaves_trade_at_half_r_or_more():
     assert PositionManager(intraday=True, paper_mode=True).evaluate_exit(pos, 101, now) is None
 
 
-def test_ablation_is_atr_trend_only_with_1330_cutoff():
+def test_paper_strategy_set_adds_guarded_breakout_and_vwap_pullback():
     import yaml
     cfg = yaml.safe_load(Path("config/config.yaml").read_text())
-    assert [name for name, item in cfg["strategies"].items() if item.get("enabled")] == ["atr_trend"]
+    enabled = {name for name, item in cfg["strategies"].items() if item.get("enabled")}
+    assert enabled == {"atr_trend", "breakout", "vwap_pullback"}
+    assert cfg["strategies"]["breakout"]["params"]["max_extension_atr"] == 0.35
+    assert cfg["strategies"]["vwap_pullback"]["params"]["max_dist_atr"] == 0.5
+    assert cfg["scoring"]["min_score_to_trade"] == 65
     assert cfg["session"]["no_new_trades_after"] == "14:45"
     assert cfg["session"]["square_off_time"] == "15:10"
     assert cfg["events"]["enabled"] is False
