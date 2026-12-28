@@ -21,7 +21,7 @@ def test_intraday_paper_rejects_setup_with_too_little_expected_net_profit():
         broker=SimpleNamespace(_slippage_pct=0.0003),
         open_position=lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("must not place order")),
     )
-    pipeline.cfg = SimpleNamespace(intraday=True, execution=SimpleNamespace(product=ProductType.MIS))
+    pipeline.cfg = SimpleNamespace(mode=SimpleNamespace(value="paper"), intraday=True, execution=SimpleNamespace(product=ProductType.MIS))
     pipeline.charges = ChargesModel()
     pipeline.strategy_diagnostics = {"unit": {"risk_rejections": 0}}
     pipeline.journal = SimpleNamespace(record_skip=lambda *args: skips.append(args))

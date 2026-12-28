@@ -177,6 +177,36 @@ class TradingPipeline:
         self._cooldown_symbols = blocked
         return blocked
 
+    def _daily_kill_switch_triggered(self, now: datetime) -> bool:
+        """Persist a daily global halt across process restarts; honor an explicit reset marker."""
+        day = now.strftime("%Y%m%d")
+        log_dir = Path(__file__).resolve().parent.parent / "logs"
+        marker = log_dir / f"paper_reset_{day}.json"
+        reset_epoch = 0.0
+        try:
+            if marker.exists():
+                reset_epoch = float(json.loads(marker.read_text()).get("reset_epoch", 0) or 0)
+        except (OSError, ValueError, TypeError):
+            logger.exception("Unable to read daily paper reset marker %s", marker)
+        for path in sorted(log_dir.glob(f"orders_{day}_*.jsonl")):
+            try:
+                with path.open() as fh:
+                    for line in fh:
+                        try:
+                            event = json.loads(line)
+                            stamp = datetime.fromisoformat(str(event.get("ts") or ""))
+                            if stamp.tzinfo is None:
+                                stamp = stamp.replace(tzinfo=timezone.utc)
+                            if stamp.timestamp() < reset_epoch:
+                                continue
+                            if event.get("action") == "KILL_SWITCH":
+                                return True
+                        except (json.JSONDecodeError, TypeError, ValueError, OverflowError):
+                            continue
+            except OSError:
+                logger.warning("Could not read kill-switch journal %s", path)
+        return False
+
     def _daily_active_symbols(self, now: datetime) -> set:
         """Find symbols still open in ANY paper run today.
 
@@ -245,8 +275,14 @@ class TradingPipeline:
 
         # 2) Global kill switches.
         open_pnl = self.positions.total_unrealized({symbol: ctx.price})
-        halt = self.risk.check_kill_switches(open_pnl, api_healthy)
+        if self.cfg.intraday and getattr(getattr(self.cfg, "mode", None), "value", getattr(self.cfg, "mode", None)) == "paper" and self._daily_kill_switch_triggered(ctx.now):
+            halt = self.risk._halt("persistent daily kill-switch already triggered")
+        else:
+            halt = self.risk.check_kill_switches(open_pnl, api_healthy)
         if halt:
+            if not getattr(self, "_kill_switch_journaled", False):
+                self.journal.record_order({"action": "KILL_SWITCH", "symbol": symbol, "reason": str(halt)})
+                self._kill_switch_journaled = True
             self.runtime_diagnostics["kill_switch_blocked"] += 1
             return
         # Session-local RiskManager state resets on a restart; enforce the daily
@@ -332,6 +368,7 @@ class TradingPipeline:
     # ------------------------------------------------------------------
     def _attach_context(self, symbol: str, ctx: StrategyContext) -> None:
         """Build market context + active events and attach to the ctx once/bar."""
+        ctx.meta["paper_mode"] = getattr(getattr(self.cfg, "mode", None), "value", getattr(self.cfg, "mode", None)) == "paper"
         if self.context_engine is not None:
             try:
                 ctx.market_context = self.context_engine.build(ctx.now, ctx.index_frames)
@@ -402,6 +439,18 @@ class TradingPipeline:
                     signal=sig,
                 )
 
+        if sig.side.value == "BUY" and self.cfg.intraday and getattr(getattr(self.cfg, "mode", None), "value", getattr(self.cfg, "mode", None)) == "paper" and strat.name in {"atr_trend","breakout","orb","vwap_pullback","index_trend","gap_and_go"}:
+            from strategies.quality import long_entry_quality
+            index_df = ctx.index_frame("NIFTY 50") if hasattr(ctx,"index_frame") else None
+            reference = sig.meta.get("level",sig.meta.get("ema",sig.entry_price))
+            atr_value = sig.meta.get("atr",ctx.meta.get("atr",0.0) if hasattr(ctx,"meta") else 0.0)
+            ok, reason, detail = long_entry_quality(ctx.df if hasattr(ctx,"df") else None,index_df,
+                sig.entry_price,reference,atr_value,pullback=(strat.name in {"atr_trend","vwap_pullback"} or bool(sig.features.get("pullback",False))))
+            if not ok:
+                return StrategyDecision(strategy_name=strat.name,symbol=sig.symbol,base_signal=sig.side,
+                    final_signal_score=0.0,trade_allowed=False,
+                    rejection_reasons=[f"strategy quality guard: {reason} ({detail})"],signal=sig)
+
         technical = self.scorer.score(sig)
 
         # Legacy path: no intelligence wired -> technical-only decision.
@@ -468,7 +517,7 @@ class TradingPipeline:
 
         # Reject uneconomic intraday trades before placing a paper order. Include
         # both-leg charges and the paper broker's configured slippage estimate.
-        if self.cfg.intraday:
+        if self.cfg.intraday and getattr(getattr(self.cfg, "mode", None), "value", getattr(self.cfg, "mode", None)) == "paper":
             expected_gross = abs(signal.target - signal.entry_price) * decision.quantity
             estimated_charges = self.charges.round_trip(
                 signal.entry_price, signal.target, decision.quantity,
@@ -476,7 +525,14 @@ class TradingPipeline:
             )
             slippage_fraction = float(getattr(self.execution.broker, "_slippage_pct", 0.0) or 0.0)
             estimated_slippage = (abs(signal.entry_price) + abs(signal.target)) * decision.quantity * slippage_fraction
-            expected_net = expected_gross - estimated_charges - estimated_slippage
+            friction = estimated_charges + estimated_slippage
+            expected_net = expected_gross - friction
+            from strategies.quality import gross_target_covers_friction
+            if not gross_target_covers_friction(expected_gross, friction):
+                stats["risk_rejections"] += 1
+                self.journal.record_skip(signal.symbol, signal.strategy,
+                    f"expected net profit blocked: planned gross target ₹{expected_gross:.2f} is below 3x charges/slippage ₹{friction:.2f}", signal.score)
+                return
             if expected_net < MIN_EXPECTED_NET_PROFIT:
                 stats["risk_rejections"] += 1
                 self.journal.record_skip(

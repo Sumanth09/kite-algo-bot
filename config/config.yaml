@@ -29,7 +29,7 @@ execution:
   order_retry: 3
 session:
   no_new_trades_after: '14:45'
-  square_off_time: '15:15'
+  square_off_time: '15:10'
   avoid_first_minutes: 5
   expiry_day_caution: true
 scoring:
@@ -47,7 +47,7 @@ scoring:
     risk_reward: 0.05
 strategies:
   orb:
-    enabled: true
+    enabled: false
     params:
       opening_range_minutes: 15
       min_rvol: 1.5
@@ -58,7 +58,7 @@ strategies:
       use_intermarket: true
       event_driven: false
   vwap_pullback:
-    enabled: true
+    enabled: false
     params:
       trend_ema: 20
       atr_stop_mult: 1.2
@@ -68,7 +68,7 @@ strategies:
       use_intermarket: true
       event_driven: false
   index_trend:
-    enabled: true
+    enabled: false
     params:
       fast_ema: 9
       slow_ema: 21
@@ -79,7 +79,7 @@ strategies:
       use_intermarket: true
       event_driven: false
   gap_and_go:
-    enabled: true
+    enabled: false
     params:
       min_gap_pct: 1.0
       max_gap_pct: 6.0
@@ -91,7 +91,7 @@ strategies:
       use_intermarket: true
       event_driven: true
   mean_reversion:
-    enabled: true
+    enabled: false
     params:
       rsi_period: 2
       rsi_buy: 10
@@ -113,7 +113,7 @@ strategies:
       use_intermarket: true
       event_driven: false
   breakout:
-    enabled: true
+    enabled: false
     params:
       lookback: 20
       min_rvol: 1.8
@@ -125,7 +125,7 @@ strategies:
       use_intermarket: true
       event_driven: false
   swing_pullback:
-    enabled: true
+    enabled: false
     params:
       trend_ema: 50
       pullback_ema: 20
@@ -136,7 +136,7 @@ strategies:
       use_intermarket: true
       event_driven: false
   swing_breakout:
-    enabled: true
+    enabled: false
     params:
       lookback: 20
       min_rvol: 1.3
@@ -146,7 +146,7 @@ strategies:
       use_intermarket: true
       event_driven: false
   swing_momentum:
-    enabled: true
+    enabled: false
     params:
       fast_ema: 20
       slow_ema: 50
@@ -212,13 +212,13 @@ decision:
     regime: 0.12
     risk: 0.08
 strategies_enabled:
-  orb: true
+  orb: false
   vwap_pullback: false
   index_trend: false
   gap_and_go: false
   mean_reversion: false
   atr_trend: true
   breakout: false
-  swing_pullback: true
-  swing_breakout: true
-  swing_momentum: true
+  swing_pullback: false
+  swing_breakout: false
+  swing_momentum: false

@@ -52,6 +52,12 @@ class AtrTrendContinuation(Strategy):
         if side is None:
             return None
 
+        if side is Side.BUY and ctx.meta.get("paper_mode", False):
+            from strategies.quality import long_entry_quality
+            ok, _, _ = long_entry_quality(df, ctx.index_frame("NIFTY 50"), price, ema_now, atr_val, pullback=True)
+            if not ok:
+                return None
+
         risk = abs(price - stop)
         if risk <= 0:
             return None
