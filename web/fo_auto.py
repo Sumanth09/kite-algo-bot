@@ -485,6 +485,12 @@ def _scan_once():
     _record_diagnostic("scan_complete", status="Scan complete", reasons=["Both underlyings evaluated; see preceding symbol records"])
     return True
 
+def _seconds_until_next_5m_bar(now):
+    """Wait until the next completed 5-minute bar can be observed."""
+    seconds = (5 - (now.minute % 5)) * 60 - now.second + 1
+    return max(1, min(300, seconds))
+
+
 def _loop():
     global THREAD
     while not STOP.is_set():
@@ -521,9 +527,15 @@ def _loop():
         if is_trading_day(now.date()) and clock_time(9,10) <= now.time() < clock_time(9,20):
             next_entry = datetime.combine(now.date(), clock_time(9,20), tzinfo=TZ)
             STOP.wait(max(1, min(300, (next_entry - now).total_seconds())))
+        elif has_positions:
+            # Open positions need frequent quote checks for protective exits.
+            STOP.wait(20)
+        elif outside_session:
+            STOP.wait(300)
         else:
-            # Stay responsive for exits; avoid 20-second polling when flat/off-hours.
-            STOP.wait(20 if has_positions or not outside_session else 300)
+            # Flat scanner: align with fresh 5-minute candles instead of
+            # repeatedly re-reading the same completed bar every 20 seconds.
+            STOP.wait(_seconds_until_next_5m_bar(now))
     with LOCK:
         STATE["status"] = "stopped" if not STATE["enabled"] else STATE["status"]
         STATE["stage"] = "Idle" if not STATE["enabled"] else STATE["stage"]
