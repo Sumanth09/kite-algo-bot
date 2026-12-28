@@ -248,14 +248,14 @@ def _candles(symbol):
                     weights["latest candle"] if ce_checks["latest candle rising"] else 0,
                     weights["futures vs VWAP"] if ce_checks["futures price above VWAP"] else 0,
                     weights["EMA separation"] if ce_checks["EMA separation >= 0.05%"] else 0,
-                    weights["RSI"] if ce_checks["RSI in 55–68"] else 0))
+                    weights["RSI"] if ce_checks["RSI in 48–65"] else 0))
     pe_score = sum((weights["5m EMA"] if pe_checks["5m EMA bearish"] else 0,
                     weights["15m EMA"] if pe_checks["15m EMA bearish"] else 0,
                     weights["price vs 5m EMA"] if pe_checks["price below 5m EMA"] else 0,
                     weights["latest candle"] if pe_checks["latest candle falling"] else 0,
                     weights["futures vs VWAP"] if pe_checks["futures price below VWAP"] else 0,
                     weights["EMA separation"] if pe_checks["EMA separation <= -0.05%"] else 0,
-                    weights["RSI"] if pe_checks["RSI in 32–45"] else 0))
+                    weights["RSI"] if pe_checks["RSI in 38–52"] else 0))
     threshold = 70
     direction = _entry_direction(ce_checks, pe_checks, ce_score, pe_score, rsi, spread, threshold)
     selected_checks = ce_checks if direction == "CE" else pe_checks
