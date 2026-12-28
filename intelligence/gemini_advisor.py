@@ -1,8 +1,7 @@
-"""Asynchronous Gemini advisor for paper-entry review and post-trade evaluation.
+"""Primary Gemini directional decision service for the intelligence paper engine.
 
-The advisor analyses qualifying technical setups and records an independent opinion.
-It may veto a paper entry only on a high-confidence REJECT. It never places, sizes,
-or overrides hard risk controls; timeouts fail open to the deterministic engine.
+Gemini decides RISE/FALL/SIDEWAYS for each qualified candidate. Hard execution,
+data-quality, sizing and intraday risk controls remain deterministic.
 """
 from __future__ import annotations
 
@@ -112,8 +111,8 @@ class GeminiAdvisor:
     def _identity(candidate: dict[str, Any]) -> str:
         return f"{candidate.get('symbol')}|{candidate.get('timestamp')}"
 
-    def review(self, candidate: dict[str, Any], timeout: float = 2.0):
-        """Wait briefly for a matching Gemini opinion; timeout never blocks the paper engine."""
+    def review(self, candidate: dict[str, Any], timeout: float = 32.0):
+        """Wait for Gemini primary direction; callers must fail closed on None."""
         identity = self._identity(candidate)
         with self._condition:
             cached = self._results.get(identity)
@@ -191,13 +190,16 @@ class GeminiAdvisor:
         model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
         public_context = PublicTradingKnowledge().gemini_context(candidate=c)
         prompt = {
-            "task": "Assess this Indian cash-equity paper-trading setup using only the supplied snapshot. Do not predict guaranteed returns.",
+            "task": "You are the primary directional analyst for an Indian cash-equity intraday paper-trading engine. Forecast RISE, FALL or SIDEWAYS over the next 30-60 minutes from the supplied snapshot. Probabilities are estimates, never guarantees.",
             "rules": [
-                "Return JSON only with verdict (APPROVE, CAUTION, REJECT), confidence (0-100), score_adjustment (-15 to 10), reasons (array of at most 3 concise strings), risk_flags (array).",
-                "Judge setup quality, trend and market-regime alignment, relative strength versus index, mapped sector, breakout/pullback context, volume, RSI/late-entry risk, stop distance, estimated charges, cost-to-risk and net reward-to-risk.",
-                "Do not invent missing data or claim sector/index confirmation unless supplied. If evidence is insufficient, choose CAUTION.",
-                "Use gemini_outcome_learning only as weak calibration evidence from exact-matched closed trades; small samples are not proof. Evaluate the current setup, not just a symbol's past losses.",
-                "You are an independent paper-trade risk reviewer. You may recommend REJECT, but never issue orders or override deterministic risk limits.", "Use historical_context only as weak evidence; small samples are not proof. Prefer CAUTION when evidence conflicts or is incomplete.", "A high-confidence REJECT should identify a concrete failure mode, not merely express uncertainty."
+                "Return JSON only: direction (RISE, FALL, SIDEWAYS), rise_probability, fall_probability, sideways_probability (0-100, sum about 100), horizon_minutes (30 or 60), verdict (APPROVE, CAUTION, REJECT), confidence (0-100), reasons (at most 3), risk_flags.",
+                "Analyse chronological recent_1m_candles OHLCV: candle bodies/wicks, higher highs/lows, failed breakouts, volume confirmation and momentum. Combine with EMA, VWAP, RSI, ATR, index/sector context and execution-cost metrics.",
+                "Explicitly compare bullish and bearish cases. Do not infer direction from strategy label or technical_score alone. Direction must reflect your independent reading of price/volume evidence.",
+                "Do not invent missing data or claim sector/index confirmation unless supplied. If evidence is mixed or incomplete, choose SIDEWAYS or CAUTION and lower confidence.",
+                "Use gemini_outcome_learning only as weak calibration from exact-matched closed trades; small samples are not proof. Evaluate this setup, not just a symbol's past losses.",
+                "You are the primary direction decision-maker, but never issue orders, set quantity, or override deterministic data-quality, stop-loss, sizing, cost or intraday risk controls.",
+                "This is long-only cash equity: RISE may qualify for BUY; FALL means do not buy and do not propose an unsupported short; SIDEWAYS means wait.",
+                "A high-confidence REJECT must identify a concrete failure mode, not merely express uncertainty."
             ],
             "gemini_outcome_learning": self._learning_context,
             "public_market_knowledge": public_context,
@@ -220,27 +222,32 @@ class GeminiAdvisor:
             raise RuntimeError("Gemini returned no text output")
         parsed = json.loads(text.strip().removeprefix("```json").removesuffix("```").strip())
         verdict = str(parsed.get("verdict", "CAUTION")).upper()
-        if verdict not in {"APPROVE", "CAUTION", "REJECT"}:
-            verdict = "CAUTION"
-        confidence = max(0, min(100, int(float(parsed.get("confidence", 0)))))
-        adjustment = max(-15, min(10, int(float(parsed.get("score_adjustment", 0)))))
-        return {
-            "symbol": c.get("symbol"),
-            "strategy": c.get("strategy"),
-            "technical_score": c.get("score"),
-            "price": c.get("price"),
-            "timestamp": c.get("timestamp"),
-            "verdict": verdict,
-            "confidence": confidence,
-            "score_adjustment": adjustment,
-            "reasons": [str(x)[:180] for x in parsed.get("reasons", [])[:3]],
-            "risk_flags": [str(x)[:180] for x in parsed.get("risk_flags", [])[:4]],
-            "model": model,
-            "analysed_at": datetime.now(timezone.utc).isoformat(),
-            "mode": "AI_ASSISTED_PAPER_VETO",
-            "public_research_matches": public_context.get("matched_discussion_count", 0),
-            "public_research_titles": [x.get("title") for x in public_context.get("public_discussion_examples", [])[:3]],
-        }
+        if verdict not in {"APPROVE", "CAUTION", "REJECT"}: verdict = "CAUTION"
+        direction = str(parsed.get("direction", "SIDEWAYS")).upper()
+        direction = {"UP":"RISE","BULLISH":"RISE","BUY":"RISE","DOWN":"FALL","BEARISH":"FALL","SELL":"FALL","NEUTRAL":"SIDEWAYS","WAIT":"SIDEWAYS"}.get(direction,direction)
+        if direction not in {"RISE","FALL","SIDEWAYS"}: direction = "SIDEWAYS"
+        def prob(k):
+            try: return max(0.0,min(100.0,float(parsed.get(k,0))))
+            except (TypeError,ValueError): return 0.0
+        probs={"rise":prob("rise_probability"),"fall":prob("fall_probability"),"sideways":prob("sideways_probability")}; total=sum(probs.values())
+        if total: probs={k:round(v*100/total,1) for k,v in probs.items()}
+        confidence=max(0,min(100,int(float(parsed.get("confidence",0)))))
+        try: horizon=max(15,min(120,int(float(parsed.get("horizon_minutes",30)))))
+        except (TypeError,ValueError): horizon=30
+        return {"symbol":c.get("symbol"),"strategy":c.get("strategy"),"technical_score":c.get("score"),"price":c.get("price"),"timestamp":c.get("timestamp"),"verdict":verdict,"direction":direction,"probabilities":probs,"horizon_minutes":horizon,"confidence":confidence,"reasons":[str(x)[:180] for x in parsed.get("reasons",[])[:3]],"risk_flags":[str(x)[:180] for x in parsed.get("risk_flags",[])[:4]],"model":model,"analysed_at":datetime.now(timezone.utc).isoformat(),"mode":"GEMINI_PRIMARY_DIRECTIONAL_DECISION","public_research_matches":public_context.get("matched_discussion_count",0),"public_research_titles":[x.get("title") for x in public_context.get("public_discussion_examples",[])[:3]]}
+
+    @staticmethod
+    def directional_gate(review: dict[str, Any] | None) -> dict[str, Any]:
+        """Only a confident, probability-supported RISE can enter this long-only engine."""
+        if not isinstance(review,dict): return {"approved":False,"action":"WAIT","reason":"gemini_review_unavailable"}
+        direction=str(review.get("direction","SIDEWAYS")).upper(); verdict=str(review.get("verdict","CAUTION")).upper()
+        try:
+            confidence=float(review.get("confidence",0) or 0); probs=review.get("probabilities") or {}; rise=float(probs.get("rise",0) or 0); fall=float(probs.get("fall",0) or 0); side=float(probs.get("sideways",0) or 0)
+        except (TypeError,ValueError,AttributeError): return {"approved":False,"action":"WAIT","reason":"gemini_invalid_probability_output"}
+        if direction=="FALL": return {"approved":False,"action":"SELL","reason":"gemini_bearish_no_long_entry","confidence":confidence,"rise_probability":rise,"fall_probability":fall}
+        if direction!="RISE": return {"approved":False,"action":"WAIT","reason":"gemini_sideways_or_unclear","confidence":confidence,"rise_probability":rise,"fall_probability":fall,"sideways_probability":side}
+        ok=verdict=="APPROVE" and confidence>=65 and rise>=60 and rise>fall
+        return {"approved":ok,"action":"BUY" if ok else "WAIT","reason":None if ok else "gemini_bullish_evidence_below_acceptance_threshold","confidence":confidence,"rise_probability":rise,"fall_probability":fall,"sideways_probability":side}
 
     @staticmethod
     def entry_score_gate(review: dict[str, Any], score: float, required_score: float) -> dict[str, Any]:
@@ -325,7 +332,7 @@ class GeminiAdvisor:
             row["average_net_pnl"] = round(row["net_pnl"] / max(1, row["matched_trades"]), 2)
         return {"matching_rule": "exact symbol + strategy + candidate timestamp",
                 "matched_trades": matched, "unmatched_trades": unmatched, "by_verdict": groups,
-                "note": "Exact-match outcome audit. Gemini high-confidence REJECT can veto a paper entry; hard risk controls remain authoritative."}
+                "note": "Exact-match outcome audit. Gemini primary direction/verdict is compared with realized net P&L; hard risk controls remain authoritative."}
 
     def status(self) -> dict[str, Any]:
         configured = bool(os.getenv("GEMINI_API_KEY", "").strip())
@@ -335,7 +342,7 @@ class GeminiAdvisor:
                 "model": os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
                 "configured": configured,
                 "status": "active" if configured else "awaiting_api_key",
-                "mode": "AI_ASSISTED_PAPER_VETO",
+                "mode": "GEMINI_PRIMARY_DIRECTIONAL_DECISION",
                 "timeouts": self._timeouts,
                 "submitted": self._submitted,
                 "completed": self._completed,
