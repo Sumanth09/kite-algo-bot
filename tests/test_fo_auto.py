@@ -126,3 +126,8 @@ def test_candles_refuse_stale_history_when_intraday_is_empty(monkeypatch):
     monkeypatch.setattr(fo_auto.lab, "_api", fake_api)
     with pytest.raises(RuntimeError, match="no completed 2026-12-28 5-minute bars"):
         fo_auto._candles("NIFTY")
+
+
+def test_flat_scanner_waits_for_next_five_minute_bar():
+    at = datetime(2026, 12, 28, 10, 7, 43, tzinfo=fo_auto.TZ)
+    assert fo_auto._seconds_until_next_5m_bar(at) == 138
