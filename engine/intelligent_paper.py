@@ -630,14 +630,26 @@ class IntelligentPaperEngine:
                                  reverse=True)
             self.candidates = self.candidates[:25]
             candidate_row = next((row for row in self.candidates if row.get("symbol") == symbol and row.get("timestamp") == candidate_payload["timestamp"]), self.candidates[0])
+            pattern_veto = adaptive.get("vetoes", {}).get(strategy)
             candidate_row["historical_pattern_check"] = {
-                "blocked": False,
-                "mode": "shadow_only_until_30_clean_post_fix_trades",
-                "reason": "historical evidence is logged only; it does not change entry eligibility or score",
+                "blocked": bool(pattern_veto),
+                "mode": "active_evidence_based_pattern_veto",
+                "reason": (pattern_veto.get("reason") if pattern_veto else
+                           "no repeated losing pattern met the minimum evidence threshold"),
                 "sample": adaptive.get("stats", {}).get(strategy, {}).get("trades", 0),
                 "symbol_sample": adaptive.get("stats", {}).get(strategy, {}).get("symbol_trades", 0),
                 "similar_setup": adaptive.get("similarity_checks", {}).get(strategy, {}),
+                "veto_details": pattern_veto,
             }
+            # Apply only repeated losses for the same regime/strategy or a
+            # feature-similar setup. A symbol's own history can reduce confidence
+            # but never veto that symbol. Reset archives are never seeded here.
+            if pattern_veto:
+                reason = "historical_losing_pattern_veto"
+                self._reject(symbol, reason, regime, score)
+                self.last_rejection["pattern_evidence"] = pattern_veto
+                candidate_row["decision"] = "rejected_historical_pattern"
+                return
             if not trade_regime_allowed:
                 self._reject(symbol, "high_volatility_index_not_bullish", regime, score)
                 candidate_row["decision"] = "shadow_only_regime_rejected"
