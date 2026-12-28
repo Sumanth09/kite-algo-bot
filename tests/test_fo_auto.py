@@ -70,3 +70,59 @@ def test_completed_bar_guard_rejects_stale_cached_bar():
         assert False, "stale bar must be rejected"
     except RuntimeError as exc:
         assert "Stale completed" in str(exc)
+
+
+def test_candles_merge_today_intraday_over_stale_history(monkeypatch):
+    from datetime import timedelta
+
+    now = datetime(2026, 12, 28, 10, 4, tzinfo=fo_auto.TZ)
+    FrozenDateTime.fixed = now
+    monkeypatch.setattr(fo_auto, "datetime", FrozenDateTime)
+    monkeypatch.setattr(fo_auto, "_validate_completed_bar", lambda symbol, stamp, current: None)
+    monkeypatch.setattr(fo_auto, "_futures_session_vwap", lambda symbol, current: (25000.0, 25010.0, "NSE_FO|TEST", 10))
+
+    history = []
+    start = datetime(2026, 12, 24, 10, 0, tzinfo=fo_auto.TZ)
+    for i in range(60):
+        stamp = start + timedelta(minutes=5 * i)
+        price = 24900.0 + i
+        history.append([stamp.isoformat(), price, price + 2, price - 1, price + 1, 1000])
+
+    intraday = []
+    start_today = datetime(2026, 12, 28, 9, 15, tzinfo=fo_auto.TZ)
+    for i in range(10):
+        stamp = start_today + timedelta(minutes=5 * i)
+        price = 25000.0 + i
+        intraday.append([stamp.isoformat(), price, price + 2, price - 1, price + 1, 1000])
+
+    def fake_api(path, params):
+        if "/intraday/" in path:
+            return {"candles": list(reversed(intraday))}
+        return {"candles": list(reversed(history))}
+
+    monkeypatch.setattr(fo_auto.lab, "_api", fake_api)
+    result = fo_auto._candles("NIFTY")
+    assert result["bar_timestamp"].startswith("2026-12-28T09:55:00")
+    assert result["completed_bars"] == 69
+
+
+def test_candles_refuse_stale_history_when_intraday_is_empty(monkeypatch):
+    from datetime import timedelta
+    import pytest
+
+    now = datetime(2026, 12, 28, 10, 4, tzinfo=fo_auto.TZ)
+    FrozenDateTime.fixed = now
+    monkeypatch.setattr(fo_auto, "datetime", FrozenDateTime)
+    history = []
+    start = datetime(2026, 12, 24, 10, 0, tzinfo=fo_auto.TZ)
+    for i in range(60):
+        stamp = start + timedelta(minutes=5 * i)
+        price = 24900.0 + i
+        history.append([stamp.isoformat(), price, price + 2, price - 1, price + 1, 1000])
+
+    def fake_api(path, params):
+        return {"candles": []} if "/intraday/" in path else {"candles": list(reversed(history))}
+
+    monkeypatch.setattr(fo_auto.lab, "_api", fake_api)
+    with pytest.raises(RuntimeError, match="no completed 2026-12-28 5-minute bars"):
+        fo_auto._candles("NIFTY")
