@@ -131,11 +131,11 @@ class BotService:
                 today = now.date().isoformat()
                 if not is_trading_day(now.date()):
                     self._upstox_auto_auth_state.update(status="waiting_for_trading_day", last_error=None)
-                elif self._upstox_auto_auth_state.get("last_refresh_date") == today:
+                elif self._upstox_auto_auth_state.get("last_refresh_date") == today and os.getenv("UPSTOX_ACCESS_TOKEN", "").strip():
                     self._upstox_auto_auth_state.update(status="refreshed_today", last_error=None)
                 elif now.time() < clock_time(8, 45):
                     self._upstox_auto_auth_state.update(status="scheduled", last_error=None)
-                elif clock_time(8, 45) <= now.time() <= clock_time(9, 5):
+                elif (not os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()) or clock_time(8, 45) <= now.time() <= clock_time(9, 5):
                     try:
                         from broker.auth_upstox import exchange_totp_token
                         payload = exchange_totp_token()
@@ -146,10 +146,10 @@ class BotService:
                         tmp.write_text(json.dumps({"date": today, "refreshed_at": now.isoformat(timespec="seconds")}))
                         tmp.replace(marker)
                         self._upstox_auto_auth_state.update(status="refreshed_today", last_refresh_date=today, last_error=None)
-                        logger.info("Upstox TOTP access token refreshed successfully before market open.")
+                        logger.info("Upstox TOTP access token authenticated successfully.")
                     except Exception as exc:
                         self._upstox_auto_auth_state.update(status="retrying", last_error=str(exc)[:240])
-                        logger.warning("Upstox automatic pre-market token refresh failed: %s", str(exc)[:240])
+                        logger.warning("Upstox automatic TOTP authentication failed: %s", str(exc)[:240])
                         threading.Event().wait(60)
                         continue
                 else:
