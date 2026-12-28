@@ -29,7 +29,7 @@ THREAD = None
 RESUME_THREAD = None
 STOP = threading.Event()
 MAX_PREMIUM = 5000.0
-STOP_PCT = 0.35
+STOP_PCT = 0.25
 TARGET_PCT = 0.50
 MAX_HOLD_MIN = 90
 UNDERLYINGS = lab.UNDERLYINGS
@@ -227,13 +227,13 @@ def _candles(symbol):
         "5m EMA bullish": fast5 > slow5, "15m EMA bullish": fast15 > slow15,
         "price above 5m EMA": last > fast5, "latest candle rising": prev < last,
         "front-month futures VWAP available": vwap is not None, "futures price above VWAP": vwap is not None and futures_last > vwap,
-        "EMA separation >= 0.05%": spread >= 0.0005, "RSI in 55–68": 55 <= rsi <= 68,
+        "EMA separation >= 0.05%": spread >= 0.0005, "RSI in 48–65": 48 <= rsi <= 65,
     }
     pe_checks = {
         "5m EMA bearish": fast5 < slow5, "15m EMA bearish": fast15 < slow15,
         "price below 5m EMA": last < fast5, "latest candle falling": prev > last,
         "front-month futures VWAP available": vwap is not None, "futures price below VWAP": vwap is not None and futures_last < vwap,
-        "EMA separation <= -0.05%": spread <= -0.0005, "RSI in 32–45": 32 <= rsi <= 45,
+        "EMA separation <= -0.05%": spread <= -0.0005, "RSI in 38–52": 38 <= rsi <= 52,
     }
     # Score aligned evidence rather than requiring every indicator to pass.
     # Keep the 5m directional trend as a hard gate; all other confirmations
@@ -257,9 +257,7 @@ def _candles(symbol):
                     weights["EMA separation"] if pe_checks["EMA separation <= -0.05%"] else 0,
                     weights["RSI"] if pe_checks["RSI in 32–45"] else 0))
     threshold = 70
-    bullish = ce_checks["5m EMA bullish"] and ce_score >= threshold
-    bearish = pe_checks["5m EMA bearish"] and pe_score >= threshold
-    direction = "CE" if bullish else ("PE" if bearish else None)
+    direction = _entry_direction(ce_checks, pe_checks, ce_score, pe_score, rsi, spread, threshold)
     selected_checks = ce_checks if direction == "CE" else pe_checks
     checks = (selected_checks if direction else {
         **{"CE · " + k: v for k, v in ce_checks.items()},
@@ -273,6 +271,21 @@ def _candles(symbol):
             "futures_vwap_bars": futures_bars, "vwap_source": "front-month NSE index futures (volume-weighted)",
             "checks": checks, "failed_checks": failed,
             "signal": "5m + 15m trend, VWAP, EMA separation and RSI aligned"}
+
+def _entry_direction(ce_checks, pe_checks, ce_score, pe_score, rsi, spread, threshold=70):
+    """Require directional confirmation and avoid chasing exhausted momentum."""
+    bullish = (
+        ce_score >= threshold and 48 <= rsi <= 65 and spread >= 0.0005
+        and ce_checks["5m EMA bullish"] and ce_checks["15m EMA bullish"]
+        and ce_checks["latest candle rising"] and ce_checks["futures price above VWAP"]
+    )
+    bearish = (
+        pe_score >= threshold and 38 <= rsi <= 52 and spread <= -0.0005
+        and pe_checks["5m EMA bearish"] and pe_checks["15m EMA bearish"]
+        and pe_checks["latest candle falling"] and pe_checks["futures price below VWAP"]
+    )
+    return "CE" if bullish else ("PE" if bearish else None)
+
 
 def _candidate(symbol, direction, expiry):
     ch = lab.chain(symbol, expiry)
@@ -528,8 +541,10 @@ def _loop():
             next_entry = datetime.combine(now.date(), clock_time(9,20), tzinfo=TZ)
             STOP.wait(max(1, min(300, (next_entry - now).total_seconds())))
         elif has_positions:
-            # Open positions need frequent quote checks for protective exits.
-            STOP.wait(20)
+            # Tight polling reduces the time between a premium stop being crossed
+            # and the next fresh-bid exit attempt. The quote freshness guard remains
+            # mandatory; no synthetic or stale-price fills are recorded.
+            STOP.wait(5)
         elif outside_session:
             STOP.wait(300)
         else:
@@ -628,4 +643,4 @@ def status():
             "max_open_positions":1,"scan_start":"09:10","entry_start":"09:20","entry_cutoff":"14:30",
             "square_off":"15:10","paper_only":True},
             "diagnostics_log":"logs/fo_scan_diagnostics.jsonl", "diagnostics_persistent":True,
-            "strategy":"Completed 5m + 15m EMA alignment, session VWAP, RSI and option depth/liquidity confirmation"}
+            "strategy":"Completed 5m + 15m EMA alignment, session VWAP, RSI exhaustion guard and option depth/liquidity confirmation"}
