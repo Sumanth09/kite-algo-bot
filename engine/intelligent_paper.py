@@ -622,6 +622,15 @@ class IntelligentPaperEngine:
                 "stop_atr_5m": round(stop_atr_5m, 4) if stop_atr_5m else None,
                 "stop_atr_timeframe": "5min", "stop_atr_multiplier": 2.5, "target_r_multiple": 2.5,
             }
+            # Supply Gemini with actual recent one-minute OHLCV candles, not just indicators.
+            recent_1m_candles = []
+            for candle_time, candle in frame.tail(30).iterrows():
+                item = {"time": str(candle_time)}
+                for field in ("open", "high", "low", "close", "volume"):
+                    if field in frame.columns: item[field] = round(self._num(candle.get(field)), 4)
+                recent_1m_candles.append(item)
+            candidate_payload["recent_1m_candles"] = recent_1m_candles
+            candidate_payload["gemini_forecast_horizon_minutes"] = [30, 60]
             symbol_history = [t for t in self.trades if t.get("symbol") == symbol][-5:]
             cohort = [t for t in self.trades if t.get("strategy") == strategy and t.get("regime") == regime][-12:]
             candidate_payload["historical_context"] = {
@@ -669,7 +678,7 @@ class IntelligentPaperEngine:
             # Use the adaptive regime threshold, including any evidence-backed
             # regime-loss buffer. The old near-threshold Gemini band accidentally
             # admitted under-threshold setups without checking an AI approval.
-            # Gemini remains advisory/shadow-only and can never bridge this gate.
+            # Gemini is the primary directional analyst after this deterministic quality gate.
             required_score = float(adaptive.get("threshold", 65.0)) + (HIGH_VOLATILITY_SCORE_BUFFER if regime == "high_volatility" else 0.0)
             candidate_row["required_score"] = round(required_score, 1)
             score_gap = max(0.0, required_score - score)
@@ -769,23 +778,39 @@ class IntelligentPaperEngine:
                 "expected_net_profit_inr": round(cost_metrics["expected_net_profit"], 2),
                 "minimum_expected_net_profit_inr": MIN_EXPECTED_NET_PROFIT,
             }
-            # RSI and extension checks above run before Gemini review.
-            ai_timeout = float(os.getenv("GEMINI_REVIEW_TIMEOUT_SECONDS", "12"))
+            # Gemini is primary for direction and candidate selection after hard deterministic checks.
+            # Missing, late or invalid Gemini output fails closed: no paper entry is opened.
+            ai_timeout = float(os.getenv("GEMINI_PRIMARY_REVIEW_TIMEOUT_SECONDS", "32"))
             ai_review = self.ai_advisor.review(candidate_payload, timeout=ai_timeout)
-            # Gemini is shadow-only: its opinion is recorded but never changes
-            # score, eligibility, sizing, or execution.
+            ai_gate = self.ai_advisor.directional_gate(ai_review)
             if ai_review:
                 candidate_row.update({
-                    "ai_verdict": str(ai_review.get("verdict", "CAUTION")).upper(),
+                    "ai_verdict": ai_review.get("verdict", "CAUTION"),
+                    "ai_direction": ai_review.get("direction", "SIDEWAYS"),
+                    "ai_probabilities": ai_review.get("probabilities", {}),
                     "ai_confidence": self._num(ai_review.get("confidence")),
+                    "ai_horizon_minutes": ai_review.get("horizon_minutes"),
                     "ai_reasons": ai_review.get("reasons", []),
                     "ai_risk_flags": ai_review.get("risk_flags", []),
-                    "ai_review_status": "shadow_completed",
-                    "ai_effect_on_decision": "none",
+                    "ai_review_status": "primary_completed",
+                    "ai_effect_on_decision": "primary",
+                    "ai_decision": ai_gate.get("action"),
                 })
             else:
-                candidate_row["ai_review_status"] = "shadow_timeout_or_unavailable"
-                candidate_row["ai_effect_on_decision"] = "none"
+                candidate_row["ai_review_status"] = "primary_unavailable_fail_closed"
+                candidate_row["ai_effect_on_decision"] = "primary_required"
+            if not ai_gate.get("approved"):
+                reason = str(ai_gate.get("reason") or "gemini_did_not_approve_bullish_direction")
+                self._reject(symbol, reason, regime, score)
+                self.last_rejection.update({
+                    "gemini_direction": ai_review.get("direction") if ai_review else None,
+                    "gemini_verdict": ai_review.get("verdict") if ai_review else None,
+                    "gemini_confidence": ai_review.get("confidence") if ai_review else None,
+                    "gemini_probabilities": ai_review.get("probabilities") if ai_review else None,
+                    "gemini_reason": reason,
+                })
+                candidate_row["decision"] = "rejected_by_gemini_primary"
+                return
             self.positions[symbol] = {"symbol":symbol,"side":"BUY","qty":qty,"entry":round(entry,2),
                 "last_price":px,"stop":round(stop,2),"target":round(target,2),
                 "estimated_round_trip_cost":round(estimated_total_charges,2),
@@ -893,4 +918,5 @@ class IntelligentPaperEngine:
                 "adaptive":self.adaptive.status(),"ai_advisor": self.ai_advisor.status(),
                 "performance_analytics": self._performance_analytics(),
                 "execution_stress": execution_stress_summary(self.trades, extra_slippage_bps=3.0),
+                "ai_outcome_audit": self.ai_advisor.outcome_audit(self.trades),
                 "ai_shadow_outcome_audit": self.ai_advisor.outcome_audit(self.trades)}
