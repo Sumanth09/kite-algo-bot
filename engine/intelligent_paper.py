@@ -30,6 +30,14 @@ HIGH_VOLATILITY_SCORE_BUFFER = 5.0
 HIGH_VOLATILITY_RISK_MULTIPLIER = 0.50
 
 
+def passes_deterministic_score_gate(score: float, required_score: float) -> bool:
+    """Never allow an AI review band to bridge a deterministic score shortfall."""
+    try:
+        return float(score) >= float(required_score)
+    except (TypeError, ValueError):
+        return False
+
+
 def downtrend_relative_strength_qualified(stock_return_pct: float, index_return_pct: float,
                                            price: float, ema20: float, ema50: float,
                                            relative_volume: float, prior_high: float) -> bool:
@@ -658,19 +666,17 @@ class IntelligentPaperEngine:
                 self._reject(symbol, "high_volatility_requires_completed_5m_confirmation", regime, score)
                 candidate_row["decision"] = "rejected_5m_confirmation"
                 return
-            required_score = (78.0 if regime == "high_volatility" else (72.0 if regime == "downtrend" else 65.0)) + (HIGH_VOLATILITY_SCORE_BUFFER if regime == "high_volatility" else 0.0)
+            # Use the adaptive regime threshold, including any evidence-backed
+            # regime-loss buffer. The old near-threshold Gemini band accidentally
+            # admitted under-threshold setups without checking an AI approval.
+            # Gemini remains advisory/shadow-only and can never bridge this gate.
+            required_score = float(adaptive.get("threshold", 65.0)) + (HIGH_VOLATILITY_SCORE_BUFFER if regime == "high_volatility" else 0.0)
             candidate_row["required_score"] = round(required_score, 1)
-            # Let Gemini review near-threshold candidates before the final score decision.
-            # The AI gate may bridge at most 4 points, and only on a high-confidence
-            # APPROVE with no material risk flags. Candidates farther below threshold
-            # remain deterministic rejects and do not consume AI calls.
-            ai_review_band = max(0.0, float(os.getenv("INTELLIGENCE_GEMINI_SCORE_REVIEW_BAND", "4")))
             score_gap = max(0.0, required_score - score)
             candidate_row["score_gap_to_threshold"] = round(score_gap, 2)
-            if score_gap > ai_review_band:
-                self._reject(symbol, "score_below_regime_threshold_outside_gemini_band", regime, score)
-                self.last_rejection["threshold"] = adaptive["threshold"]
-                self.last_rejection["required_score"] = round(required_score, 1)
+            if not passes_deterministic_score_gate(score, required_score):
+                self._reject(symbol, "score_below_deterministic_regime_threshold", regime, score)
+                self.last_rejection["threshold"] = round(required_score, 1)
                 self.last_rejection["score_gap"] = round(score_gap, 2)
                 candidate_row["decision"] = "rejected_score"
                 return
