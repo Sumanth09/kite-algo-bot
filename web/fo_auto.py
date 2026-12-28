@@ -146,17 +146,23 @@ def _futures_session_vwap(symbol, now):
 
 def _candles(symbol):
     key = quote(UNDERLYINGS[symbol], safe="")
-    end = datetime.now(TZ).date()
+    now = datetime.now(TZ)
+    end = now.date()
     start = end - timedelta(days=7)
-    data = lab._api(f"/v3/historical-candle/{key}/minutes/5/{end.isoformat()}/{start.isoformat()}", {})
-    candles = data.get("candles", []) if isinstance(data, dict) else []
-    if len(candles) < 60:
-        raise RuntimeError(f"Not enough 5-minute history for {symbol}; refusing a weak signal.")
 
-    # Upstox timestamps are normalized and sorted oldest-to-newest. Ignore the
-    # currently-forming 5-minute bar so signals only use completed candles.
-    parsed = []
-    for c in candles:
+    # Historical candles provide indicator warm-up, but Upstox's date-range
+    # endpoint can lag the live session. Always merge today's dedicated
+    # intraday endpoint; it is the source of truth for the current trading day.
+    history_data = lab._api(
+        f"/v3/historical-candle/{key}/minutes/5/{end.isoformat()}/{start.isoformat()}", {}
+    )
+    intraday_data = lab._api(f"/v3/historical-candle/intraday/{key}/minutes/5", {})
+    history_candles = history_data.get("candles", []) if isinstance(history_data, dict) else []
+    intraday_candles = intraday_data.get("candles", []) if isinstance(intraday_data, dict) else []
+
+    parsed_by_time = {}
+    today_completed = 0
+    for c in list(history_candles) + list(intraday_candles):
         if len(c) < 6 or c[4] is None:
             continue
         try:
@@ -164,17 +170,22 @@ def _candles(symbol):
             if ts.tzinfo is None:
                 ts = ts.replace(tzinfo=TZ)
             ts = ts.astimezone(TZ)
-            if ts + timedelta(minutes=5) <= datetime.now(TZ):
-                parsed.append((ts, float(c[1]), float(c[2]), float(c[3]), float(c[4]), float(c[5] or 0)))
+            if ts + timedelta(minutes=5) > now:
+                continue
+            bar = (ts, float(c[1]), float(c[2]), float(c[3]), float(c[4]), float(c[5] or 0))
+            # Intraday data is appended after history and therefore wins on
+            # duplicate timestamps.
+            parsed_by_time[ts] = bar
+            if ts.date() == end:
+                today_completed += 1
         except (TypeError, ValueError, IndexError):
             continue
-    parsed.sort(key=lambda x: x[0])
-    # Remove duplicate timestamps and require a meaningful sample.
-    bars = []
-    seen = set()
-    for b in parsed:
-        if b[0] not in seen:
-            bars.append(b); seen.add(b[0])
+
+    if today_completed == 0:
+        raise RuntimeError(
+            f"Upstox intraday endpoint returned no completed {end.isoformat()} 5-minute bars for {symbol}; refusing stale history."
+        )
+    bars = [parsed_by_time[k] for k in sorted(parsed_by_time)]
     if len(bars) < 60:
         raise RuntimeError(f"Only {len(bars)} completed 5-minute candles available for {symbol}; skipped.")
     # Reject stale/replayed scans. A fresh scan must contain a newly completed
