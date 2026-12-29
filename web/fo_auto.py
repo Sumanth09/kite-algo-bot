@@ -497,7 +497,7 @@ def _scan_once():
                 STATE["entries"] += 1
                 STATE["selected"] = {"underlying":symbol,"side":direction,"strike":option["strike"],
                     "expiry":expiry,"premium":option["ask"],"lot_size":lot,"spot":trend["last"],
-                    "rsi":round(trend["rsi"],1),"reason":reason}
+                    "rsi":round(trend["rsi"],1),"reason":reason, **ai_metrics}
                 STATE["symbol_diagnostics"][symbol] = {
                     "status": "Paper entry opened", "direction": direction, "reasons": [reason],
                     "checks": trend.get("checks", {}), "spot": trend.get("last"),
@@ -661,8 +661,9 @@ def resume_on_startup():
         return status()
 
 def status():
+    from intelligence.gemini_fo_advisor import FO_GEMINI
     with LOCK:
-        return {**STATE, "public_market_knowledge": PublicTradingKnowledge().status(),
+        return {**STATE, "gemini": FO_GEMINI.status(), "public_market_knowledge": PublicTradingKnowledge().status(),
             "risk": {"max_premium_per_trade":MAX_PREMIUM,
             "stop_loss_pct":STOP_PCT*100,"profit_target_pct":TARGET_PCT*100,
             "max_hold_minutes":MAX_HOLD_MIN,"max_daily_loss":4000,
