@@ -94,6 +94,7 @@ class BotService:
         )
         self._knowledge_thread.start()
         self._intelligent_md = None
+        self._intelligent_feed_unhealthy_since = None
         self._intelligent_scanner_state = {"mode":"independent_upstox", "status":"starting",
             "subscribed_symbols":0, "seeded_symbols":0, "last_tick_at":None, "last_error":None}
         self._intelligent_attach_thread = threading.Thread(
@@ -218,6 +219,27 @@ class BotService:
                     logger.info("Intelligent independent Upstox scanner started: %d symbols subscribed; %d seeded from cache.", len(md._token_symbol), seeded)
                 md = self._intelligent_md
                 fresh = bool(md and md.last_poll_at and md.connected)
+                if fresh:
+                    self._intelligent_feed_unhealthy_since = None
+                elif md is not None:
+                    now_mono = time.monotonic()
+                    if self._intelligent_feed_unhealthy_since is None:
+                        self._intelligent_feed_unhealthy_since = now_mono
+                    elif now_mono - self._intelligent_feed_unhealthy_since >= 30.0:
+                        logger.warning("Intelligent Upstox feed unhealthy for %.0fs; recycling the quote poller.",
+                                       now_mono - self._intelligent_feed_unhealthy_since)
+                        try:
+                            md.stop()
+                        except Exception:
+                            logger.exception("Unable to stop unhealthy Intelligent quote poller")
+                        self._intelligent_md = None
+                        self._intelligent_feed_unhealthy_since = None
+                        self._intelligent_engine.feed_attached = False
+                        self._intelligent_scanner_state.update(
+                            status="reconnecting",
+                            last_error="Quote feed stalled; automatically restarting Upstox polling")
+                        threading.Event().wait(2)
+                        continue
                 self._intelligent_scanner_state.update(status="running" if fresh else "feed_stale",
                     last_tick_at=md.last_live_tick_at if md else None,
                     subscribed_symbols=len(md._token_symbol) if md else 0)
