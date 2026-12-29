@@ -71,6 +71,8 @@ class LiveOrchestrator:
         # poll freshness rather than the legacy websocket-connected flag.
         self._live_feed_started_at = time.monotonic()
         self._live_feed_stale_seconds = 120.0
+        self._feed_unhealthy_since = None
+        self._last_feed_restart_at = 0.0
         # A single failed broker profile probe is transient until proven
         # otherwise. Pause entries immediately; require 60s sustained failure
         # before the broker-health kill switch is allowed to liquidate.
@@ -277,6 +279,40 @@ class LiveOrchestrator:
             logger.warning("event refresh failed: %s", exc)
 
     # ------------------------------------------------------------------
+    def _recover_stale_live_feed(self) -> None:
+        """Recycle a persistently disconnected Upstox quote poller.
+
+        A transient failed quote cycle only pauses fresh entries. If the feed
+        stays disconnected, restart its polling thread so the session can recover
+        without a manual application restart. Existing positions are preserved.
+        """
+        if self.data_feed != "live":
+            return
+        now = time.monotonic()
+        if bool(getattr(self.md, "connected", False)):
+            self._feed_unhealthy_since = None
+            return
+        if self._feed_unhealthy_since is None:
+            self._feed_unhealthy_since = now
+            return
+        if now - self._feed_unhealthy_since < 30.0:
+            return
+        if now - self._last_feed_restart_at < 60.0:
+            return
+        logger.warning("Upstox market-data feed disconnected for %.0fs; restarting quote polling.",
+                       now - self._feed_unhealthy_since)
+        try:
+            self.md.stop()
+            self.md.start_live(self.cfg.upstox_access_token)
+            self._live_feed_started_at = now
+            self._last_feed_restart_at = now
+            self._feed_unhealthy_since = None
+        except Exception:
+            self._last_feed_restart_at = now
+            self._feed_unhealthy_since = now
+            logger.exception("Automatic Upstox market-data feed restart failed")
+
+    # ------------------------------------------------------------------
     def _live_feed_healthy(self) -> bool:
         """Treat live quote polling as healthy while its last cycle is fresh.
 
@@ -382,6 +418,7 @@ class LiveOrchestrator:
             self._maybe_refresh_events()
 
             open_pnl = self.pipeline.positions.total_unrealized(self._prices())
+            self._recover_stale_live_feed()
             feed_healthy = self._live_feed_healthy()
             # Feed staleness pauses new entries; the kill switch handles broker
             # failures and portfolio limits, not a temporary quote-feed gap.
