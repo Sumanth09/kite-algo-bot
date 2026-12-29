@@ -34,6 +34,7 @@ def test_pre_entry_warmup_scans_but_never_opens_position(monkeypatch, tmp_path):
     monkeypatch.setattr(fo_auto, "datetime", FrozenDateTime)
     monkeypatch.setattr(fo_auto, "DIAGNOSTICS_LOG", tmp_path / "fo_scan_diagnostics.jsonl")
     monkeypatch.setattr(fo_auto, "_manage_positions", lambda now: {"positions": []})
+    monkeypatch.setattr(fo_auto, "_today_net", lambda: 0.0)
     monkeypatch.setattr(fo_auto, "is_trading_day", lambda day: True)
     monkeypatch.setattr(fo_auto, "_candles", lambda symbol: {"direction": "CE", "checks": {"trend": True},
         "failed_checks": [], "last": 25000, "rsi": 60, "vwap": 24990, "vwap_source": "test",
