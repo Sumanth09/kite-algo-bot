@@ -28,7 +28,7 @@ class FOGeminiAdvisor:
         self.errors = 0
         self.last_error = None
 
-    def review(self, symbol: str, trend: dict[str, Any]) -> dict[str, Any] | None:
+    def review(self, symbol: str, trend: dict[str, Any], trade_history: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
         """Synchronously obtain one primary decision for each fresh completed bar."""
         key = os.getenv("GEMINI_API_KEY", "").strip()
         if not key:
@@ -69,6 +69,12 @@ class FOGeminiAdvisor:
                 "APPROVE only when the evidence is clear and the probability advantage is meaningful. Do not invent news, events, data or volume.",
                 "You are the primary directional decision-maker, not the execution or risk manager. Never set quantity, premium stop, target, or override stale-data, contract-liquidity, spread, sizing, daily-loss, one-position or square-off safeguards."
             ],
+            "recent_closed_f_and_o_outcomes": [
+                {"underlying": t.get("underlying"), "side": t.get("side"), "net_pnl": t.get("net_pnl"),
+                 "exit_reason": t.get("exit_reason"), "opened_at": t.get("opened_at"), "closed_at": t.get("closed_at")}
+                for t in (trade_history or [])[:12]
+            ],
+            "learning_rule": "Use recent outcomes only as weak context to identify recurring failure patterns. Do not blacklist an underlying, do not overfit a single loss, and do not assume a past winning side predicts the next move.",
             "market_snapshot": candidate,
         }
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
