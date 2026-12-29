@@ -439,7 +439,7 @@ def _scan_once():
             # Gemini is the primary F&O directional analyst. Deterministic scores are
             # context only; data-quality, liquidity, execution and risk guards stay hard.
             from intelligence.gemini_fo_advisor import FO_GEMINI
-            review = FO_GEMINI.review(symbol, trend)
+            review = FO_GEMINI.review(symbol, trend, s.get("trades", []))
             ai_gate = FO_GEMINI.decision_gate(review, trend)
             ai_metrics = {"gemini_verdict": (review or {}).get("verdict"),
                           "gemini_direction": (review or {}).get("direction"),
