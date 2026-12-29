@@ -144,6 +144,10 @@ class FOGeminiAdvisor:
             return {"approved": False, "direction": "WAIT", "reason": "hard_guard_oversold_rsi"}
         if trend.get("vwap") is None or trend.get("futures_last") is None:
             return {"approved": False, "direction": "WAIT", "reason": "hard_guard_missing_futures_vwap"}
+        risk_flags = [str(x).upper() for x in (review.get("risk_flags") or [])]
+        severe_flags = ("EVENT_RISK", "EXTREME_VOLATILITY", "FALSE_BREAKOUT", "DATA_GAP", "INVALID_DATA")
+        if any(flag in item for item in risk_flags for flag in severe_flags):
+            return {"approved": False, "direction": "WAIT", "reason": "gemini_flagged_material_risk"}
         relevant = rise if direction == "CE" else fall
         opposing = fall if direction == "CE" else rise
         approved = verdict == "APPROVE" and confidence >= 72 and relevant >= 65 and relevant - max(opposing, side) >= 15
