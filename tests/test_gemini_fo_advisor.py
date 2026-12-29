@@ -35,3 +35,9 @@ def test_gemini_fo_gate_keeps_hard_exhaustion_and_data_guards():
 
 def test_gemini_fo_gate_fails_closed_when_ai_unavailable():
     assert not FOGeminiAdvisor.decision_gate(None, {"rsi": 55, "vwap": 25000, "futures_last": 25010})["approved"]
+
+
+def test_gemini_fo_gate_rejects_material_risk_flags():
+    review = _review()
+    review["risk_flags"] = ["FALSE_BREAKOUT_RISK"]
+    assert not FOGeminiAdvisor.decision_gate(review, {"rsi": 55, "vwap": 25000, "futures_last": 25010})["approved"]
