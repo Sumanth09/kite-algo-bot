@@ -270,6 +270,7 @@ def _candles(symbol):
             "completed_bars": len(bars), "bar_timestamp": bar_timestamp.isoformat(), "futures_last": futures_last, "futures_key": futures_key,
             "futures_vwap_bars": futures_bars, "vwap_source": "front-month NSE index futures (volume-weighted)",
             "checks": checks, "failed_checks": failed,
+            "recent_5m_candles": [{"time": b[0].isoformat(), "open": b[1], "high": b[2], "low": b[3], "close": b[4], "volume": b[5]} for b in bars[-30:]],
             "signal": "5m + 15m trend, VWAP, EMA separation and RSI aligned"}
 
 def _entry_direction(ce_checks, pe_checks, ce_score, pe_score, rsi, spread, threshold=70):
@@ -435,6 +436,31 @@ def _scan_once():
                     STATE["last_decision"] = f"{symbol}: warm-up scan complete; no entries before 09:20 IST."
                 _record_diagnostic("symbol_scan", symbol, warm_status, direction, warm_reasons, trend.get("checks", {}), metrics)
                 continue
+            # Gemini is the primary F&O directional analyst. Deterministic scores are
+            # context only; data-quality, liquidity, execution and risk guards stay hard.
+            from intelligence.gemini_fo_advisor import FO_GEMINI
+            review = FO_GEMINI.review(symbol, trend)
+            ai_gate = FO_GEMINI.decision_gate(review, trend)
+            ai_metrics = {"gemini_verdict": (review or {}).get("verdict"),
+                          "gemini_direction": (review or {}).get("direction"),
+                          "gemini_confidence": (review or {}).get("confidence"),
+                          "gemini_rise_probability": (review or {}).get("rise_probability"),
+                          "gemini_fall_probability": (review or {}).get("fall_probability"),
+                          "gemini_model": (review or {}).get("model"),
+                          "gemini_reason": ai_gate.get("reason")}
+            if not ai_gate.get("approved"):
+                reasons = [ai_gate.get("reason") or "Gemini did not approve the setup"] + list((review or {}).get("reasons", []))
+                with LOCK:
+                    STATE["symbol_diagnostics"][symbol] = {
+                        "status": "Gemini rejected / wait", "direction": "—", "reasons": reasons,
+                        "checks": trend.get("checks", {}), "spot": trend.get("last"),
+                        "rsi": round(trend.get("rsi", 0), 1), **ai_metrics,
+                        "updated_at": now.isoformat(timespec="seconds")}
+                    STATE["last_decision"] = f"{symbol}: Gemini WAIT — {ai_gate.get('reason') or 'no approval'}."
+                _record_diagnostic("gemini_decision", symbol, "Gemini rejected / wait", "WAIT", reasons,
+                    trend.get("checks", {}), {"spot": trend.get("last"), "rsi": round(trend.get("rsi", 0), 1), **ai_metrics})
+                continue
+            direction = ai_gate["direction"]
             if not direction:
                 reasons = trend.get("failed_checks", [])
                 with LOCK:
@@ -459,7 +485,7 @@ def _scan_once():
                         "status": "Trend found; contract rejected", "direction": direction,
                         "reasons": [reason], "checks": trend.get("checks", {}),
                         "spot": trend.get("last"), "rsi": round(trend.get("rsi", 0), 1),
-                        "updated_at": now.isoformat(timespec="seconds")}
+                        **ai_metrics, "updated_at": now.isoformat(timespec="seconds")}
                     STATE["last_decision"] = f"{symbol}: {reason}."
                 _record_diagnostic("symbol_scan", symbol, "Trend found; contract rejected", direction, [reason], trend.get("checks", {}),
                     {"spot": trend.get("last"), "rsi": round(trend.get("rsi", 0), 1)})
@@ -475,13 +501,13 @@ def _scan_once():
                 STATE["symbol_diagnostics"][symbol] = {
                     "status": "Paper entry opened", "direction": direction, "reasons": [reason],
                     "checks": trend.get("checks", {}), "spot": trend.get("last"),
-                    "rsi": round(trend.get("rsi", 0), 1), "updated_at": now.isoformat(timespec="seconds")}
+                    "rsi": round(trend.get("rsi", 0), 1), **ai_metrics, "updated_at": now.isoformat(timespec="seconds")}
                 STATE["last_decision"] = f"Paper BUY {symbol} {option['strike']} {direction}, {lot} units. {reason}."
                 STATE["status"] = "position_open"
                 STATE["stage"] = "Position opened; automatic exit rules active"
             _record_diagnostic("paper_entry", symbol, "Paper entry opened", direction, [reason], trend.get("checks", {}),
                 {"spot": trend.get("last"), "rsi": round(trend.get("rsi", 0), 1), "strike": option.get("strike"),
-                 "expiry": expiry, "premium": option.get("ask"), "lot_size": lot})
+                 "expiry": expiry, "premium": option.get("ask"), "lot_size": lot, **ai_metrics})
             return
         except Exception as exc:
             with LOCK:
